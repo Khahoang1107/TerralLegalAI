@@ -1287,7 +1287,8 @@ async def preview_pdf_form(
 @router.post("/analyze-docx")
 async def analyze_docx(file: UploadFile = File(...)):
     """
-    d ng PyMuPDF b c t ch t a    X,Y,W,H v  x a tag  n tr n PDF.
+    Dùng PyMuPDF bóc tách tọa độ X,Y,W,H và xóa tag ẩn trên PDF.
+    Tự động hỗ trợ cả file Word .docx hiện đại và chuyển đổi file .doc (Word 97-2003 cũ) nếu cần.
     """
 
     try:
@@ -1296,10 +1297,56 @@ async def analyze_docx(file: UploadFile = File(...)):
         os.makedirs(temp_dir, exist_ok=True)
         raw_path = os.path.join(temp_dir, f"{temp_id}_raw.docx")
         
-        with open(raw_path, "wb") as f:
-            f.write(await file.read())
-            
-        doc = docx.Document(raw_path)
+        file_bytes = await file.read()
+        if not file_bytes:
+            raise HTTPException(status_code=400, detail="File tải lên bị rỗng (0 bytes). Vui lòng chọn lại file Word.")
+
+        # Kiểm tra file có phải định dạng Word cũ .doc (OLE2 Binary) hay không
+        is_legacy_doc = (file.filename and file.filename.lower().endswith(".doc")) or file_bytes[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+        if is_legacy_doc:
+            legacy_path = os.path.join(temp_dir, f"{temp_id}_legacy.doc")
+            with open(legacy_path, "wb") as f:
+                f.write(file_bytes)
+            converted = False
+            try:
+                import subprocess
+                subprocess.run([
+                    "libreoffice", "--headless", "--convert-to", "docx",
+                    "--outdir", os.path.abspath(temp_dir),
+                    os.path.abspath(legacy_path)
+                ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+                converted_docx = os.path.join(temp_dir, f"{temp_id}_legacy.docx")
+                if os.path.exists(converted_docx):
+                    if os.path.exists(raw_path):
+                        os.remove(raw_path)
+                    os.rename(converted_docx, raw_path)
+                    converted = True
+            except Exception as conv_err:
+                import logging
+                logging.getLogger(__name__).warning(f"Chuyển đổi .doc sang .docx thất bại: {conv_err}")
+            finally:
+                if os.path.exists(legacy_path):
+                    try:
+                        os.remove(legacy_path)
+                    except Exception:
+                        pass
+
+            if not converted or not os.path.exists(raw_path):
+                raise HTTPException(
+                    status_code=400,
+                    detail="File tải lên có định dạng Word cũ (.doc). Hệ thống yêu cầu định dạng .docx. Vui lòng mở file bằng Microsoft Word và Lưu dưới dạng 'Word Document (*.docx)' rồi tải lên lại."
+                )
+        else:
+            with open(raw_path, "wb") as f:
+                f.write(file_bytes)
+
+        try:
+            doc = docx.Document(raw_path)
+        except Exception as docx_err:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Không thể đọc file Word: file có thể bị hỏng hoặc định dạng không đúng ({str(docx_err)}). Vui lòng lưu lại dưới định dạng Word Document (.docx) chuẩn."
+            )
         normalize_docx_symbols(doc)
         doc.save(raw_path)
         # Detect: ASCII dots/underscores (3+), tabs, checkbox ☐,
@@ -1617,6 +1664,8 @@ async def analyze_docx(file: UploadFile = File(...)):
             "total_blanks": total_blanks,
             "temp_id": temp_id,
         }
+    except HTTPException:
+        raise
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -1723,6 +1772,8 @@ async def ai_predict(body: AiPredictRequest):
             "zones": enriched_zones,
             "total": len(predictions),
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Lỗi AI predict: {str(e)}")
 

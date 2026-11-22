@@ -132,3 +132,17 @@ dummy.docx
 /TT23_content.txt
 /HINH_3_1_5_LOP_KIEN_TRUC.*
 /HINH_3_1_KIEN_TRUC_CHINH_THUC.*
+
+# Thesis & evaluation artifacts
+/BO_25_CAU_HOI_*.md
+/DANH_MUC_*.md
+/HINH_3_1_*.md
+/TAP_KIEM_THU_*.md
+/TaiLieuThamKhao_*.ris
+/_Kho_Luu_Tru_Lich_Su_Dev/
+/data/evaluation_results/
+/data/test_cases/
+/rq3_blind_kit/
+/scripts/evaluate_*.py
+/scripts/run_defense_*.py
+/word/

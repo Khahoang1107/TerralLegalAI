@@ -3326,7 +3326,10 @@ function FormsView() {
 
   const handleAnalyzeDocx = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!docxFile) return showToast("Vui lòng chọn file Word (.docx)", "error");
+    if (!docxFile) return showToast("Vui lòng chọn file Word (.docx hoặc .doc)", "error");
+    if (docxFile.name.toLowerCase().endsWith(".doc")) {
+      showToast("Đang tự động chuyển đổi file .doc và phân tích...", "success");
+    }
     setUploading(true);
     try {
       const res = await formsApi.analyzeDocx(docxFile);
@@ -6294,8 +6297,14 @@ function FormsView() {
                     textAlign: "center", marginBottom: 20, cursor: "pointer"
                   }} onClick={() => document.getElementById("docx-upload-input")?.click()}>
                     <UploadCloud size={32} style={{ color: "#9ca3af", margin: "0 auto 12px" }} />
-                    <p style={{ fontWeight: 600, marginBottom: 4 }}>{docxFile ? docxFile.name : "Kéo thả file Word (.docx) hoặc nhấp để chọn"}</p>
-                    <p style={{ fontSize: "0.8rem", color: "#9ca3af" }}>{docxFile ? `${(docxFile.size / 1024 / 1024).toFixed(1)} MB` : "Hỗ trợ định dạng .docx"}</p>
+                    <p style={{ fontWeight: 600, marginBottom: 4 }}>{docxFile ? docxFile.name : "Kéo thả file Word (.docx, .doc) hoặc nhấp để chọn"}</p>
+                    <p style={{ fontSize: "0.8rem", color: "#9ca3af" }}>
+                      {docxFile
+                        ? (docxFile.size < 1024 * 1024
+                            ? `${Math.max(1, Math.round(docxFile.size / 1024))} KB`
+                            : `${(docxFile.size / 1024 / 1024).toFixed(1)} MB`)
+                        : "Hỗ trợ định dạng .docx và .doc"}
+                    </p>
                   </div>
                   <input id="docx-upload-input" type="file" accept=".docx,.doc" style={{ display: "none" }}
                     onChange={(e) => setDocxFile(e.target.files?.[0] ?? null)} />
