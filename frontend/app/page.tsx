@@ -4099,7 +4099,7 @@ function FormsView() {
           <p>Tải lên file Word và AI sẽ tự động nhận diện khoảng trống.</p>
         </div>
         <div>
-          <button type="button" className="primary-button fit" onClick={() => setShowModeSelector(true)} style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+          <button type="button" className="primary-button fit" onClick={() => setShowModal(true)} style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
             <UploadCloud size={17} /> Thêm Biểu mẫu thông minh
           </button>
         </div>
@@ -6181,17 +6181,7 @@ function FormsView() {
                 onMouseOut={(e) => e.currentTarget.style.borderColor = "#cfd7d1"}
               >
                 <div style={{ fontWeight: 600, color: "#1e293b", fontSize: 15, marginBottom: 4 }}>✨ Tạo bằng AI (Trực quan)</div>
-                <div style={{ color: "#64748b", fontSize: 13 }}>Tải file Word trống lên, AI sẽ tự động quét khoảng trống và gợi ý tên trường. (Khuyên dùng)</div>
-              </button>
-
-              <button 
-                onClick={() => { setShowModeSelector(false); setShowManualUploadModal(true); }}
-                style={{ padding: 16, border: "1px solid #cfd7d1", borderRadius: 8, background: "#f8fafc", textAlign: "left", cursor: "pointer", transition: "all 0.2s" }}
-                onMouseOver={(e) => e.currentTarget.style.borderColor = "#4f46e5"}
-                onMouseOut={(e) => e.currentTarget.style.borderColor = "#cfd7d1"}
-              >
-                <div style={{ fontWeight: 600, color: "#1e293b", fontSize: 15, marginBottom: 4 }}>⚙ Tải lên cấu hình (Nâng cao)</div>
-                <div style={{ color: "#64748b", fontSize: 13 }}>Tải lên trực tiếp file JSON Schema và file Word mẫu đã cắm sẵn thẻ Jinja2. Dành cho Admin pro.</div>
+                <div style={{ color: "#64748b", fontSize: 13 }}>Tải file Word trống lên, AI sẽ tự động quét khoảng trống và gợi ý tên trường.</div>
               </button>
             </div>
           </div>
