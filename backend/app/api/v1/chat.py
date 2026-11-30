@@ -115,10 +115,42 @@ async def _load_chat_history(
     return [{"role": m.role, "content": m.content} for m in reversed(messages)]
 
 
+_NON_BOOL_FIELD_TYPES = {"digit_group", "number", "date", "choice"}
+_NON_BOOL_NAME_MARKERS = (
+    "lần thứ", "lan thu", "số ", "mã ", "cccd", "cmnd", "hộ chiếu",
+    "mã số thuế", "mst", "tên ", "địa chỉ", "ngày", "tháng", "năm",
+    "diện tích", "số tiền", "tỷ lệ", "hệ số", "lý do", "nội dung",
+    "chi tiết", "ghi chú", "căn cứ", "thông tin",
+)
+_LEGACY_BOOL_NAME_MARKERS = (
+    "duy nhất", "duy nhat", "lần đầu", "lan dau",
+    "đồng sở hữu", "dong so huu",
+    "đã có giấy", "da co giay", "chưa có giấy", "chua co giay",
+    "đã có sổ", "da co so", "chưa có sổ", "chua co so",
+)
+
+
+def is_boolean_like_field(field: dict) -> bool:
+    """Nhận diện trường Có/Không mà không nhận nhầm trường số/chữ (VD: 'Bổ sung lần thứ', 'CCCD (trường hợp chưa có MST)')."""
+    from backend.app.rag.agent import get_friendly_name
+
+    field_type = str(field.get("type", "string")).strip().lower()
+    if field_type in ("boolean", "checkbox"):
+        return True
+    if field_type in _NON_BOOL_FIELD_TYPES:
+        return False
+
+    raw_name = get_friendly_name(field).strip().lower()
+    cleaned_name = re.sub(r"\([^)]*\)", " ", raw_name)
+    cleaned_name = re.sub(r"\s+", " ", cleaned_name).strip()
+    if any(marker in cleaned_name for marker in _NON_BOOL_NAME_MARKERS):
+        return False
+    return any(marker in cleaned_name for marker in _LEGACY_BOOL_NAME_MARKERS)
+
+
 def build_polished_question(field: dict, is_first: bool = False) -> str:
     from backend.app.rag.agent import get_friendly_name
     field_name = get_friendly_name(field)
-    field_type = str(field.get("type", "string")).lower()
     fn_lower = field_name.strip().lower()
 
     if field.get("is_virtual") or str(field.get("key", "")).startswith("section_condition_"):
@@ -130,16 +162,7 @@ def build_polished_question(field: dict, is_first: bool = False) -> str:
         return reply[0].upper() + reply[1:] if len(reply) > 1 else reply
 
     # 1. Các trường kiểu Checkbox / Boolean hoặc mang tính xác nhận Có-Không
-    is_bool_like = (
-        field_type in ("boolean", "checkbox") or
-        any(k in fn_lower for k in [
-            "duy nhất", "duy nhat", "lần đầu", "lan dau", "bổ sung", "bo sung",
-            "miễn giảm", "mien giam", "đồng sở hữu", "dong so huu",
-            "đã có", "da co", "chưa có", "chua co"
-        ])
-    )
-
-    if is_bool_like:
+    if is_boolean_like_field(field):
         if any(k in fn_lower for k in ["thửa duy nhất", "đất duy nhất", "duy nhất"]):
             q = "đây có phải là **thửa đất duy nhất** của bạn không ạ? *(Có / Không)*"
         elif any(k in fn_lower for k in ["đã có giấy", "có giấy"]):
@@ -169,7 +192,9 @@ def build_polished_question(field: dict, is_first: bool = False) -> str:
     is_opt = not field.get("required")
     opt_suffix = " *(nếu chưa rõ hoặc không có, bạn có thể bỏ qua)*" if is_opt else ""
 
-    if any(k in fn_lower for k in ["họ và tên", "họ tên", "tên người", "người nộp thuế", "người sử dụng"]):
+    if any(k in fn_lower for k in ["lần thứ", "lan thu"]):
+        q = f"{prefix}**{field_name}** là lần thứ mấy ạ? (ví dụ: 1, 2...){opt_suffix}"
+    elif any(k in fn_lower for k in ["họ và tên", "họ tên", "tên người", "người nộp thuế", "người sử dụng"]):
         q = f"{prefix}bạn vui lòng cho biết **{field_name}** là ai ạ?"
     elif fn_lower.startswith("kỳ tính thuế") or "năm" in fn_lower:
         q = f"{prefix}**{field_name}** là năm nào ạ?{opt_suffix}"
@@ -685,14 +710,11 @@ Yêu cầu:
             if not result.is_complete and result.next_field_key:
                 asked_field = field_map.get(result.next_field_key, {})
                 fn_lower = str(asked_field.get("name", "")).lower()
-                ft_lower = str(asked_field.get("type", "string")).lower()
-                is_bool_like = (
-                    ft_lower in ("boolean", "checkbox") or
-                    any(k in fn_lower for k in [
-                        "duy nhất", "duy nhat", "lần đầu", "lan dau", "bổ sung", "bo sung",
-                        "miễn giảm", "mien giam", "đồng sở hữu", "dong so huu",
-                        "đã có", "da co", "chưa có", "chua co"
-                    ])
+                is_bool_like = is_boolean_like_field(asked_field)
+                is_digression_reply = "Quay lại biểu mẫu:" in result.assistant_reply
+                is_retry_reply = (
+                    result.next_field_key in invalid_fields
+                    or bool(last_asked_field and last_asked_field.get("key") == result.next_field_key)
                 )
 
                 if not form_intro_shown:
@@ -701,7 +723,10 @@ Yêu cầu:
                         result.assistant_reply = build_one_of_choice_question(members)
                     else:
                         result.assistant_reply = f"Để bắt đầu, {build_polished_question(asked_field, is_first=True)}"
-                elif is_bool_like or ("là gì" in result.assistant_reply.lower() and not any(k in fn_lower for k in ["số nhà", "đường", "tổ", "thôn", "ngõ", "hẻm"])):
+                elif not is_digression_reply and not is_retry_reply and (
+                    is_bool_like
+                    or ("là gì" in result.assistant_reply.lower() and not any(k in fn_lower for k in ["số nhà", "đường", "tổ", "thôn", "ngõ", "hẻm"]))
+                ):
                     # Chuẩn hóa ngay câu hỏi Có/Không hoặc câu hỏi ngô nghê do LLM sinh ra
                     result.assistant_reply = build_polished_question(asked_field, is_first=False)
                 result.assistant_reply, flow_state["introduced_groups"] = prepend_group_introduction(
