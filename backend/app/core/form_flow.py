@@ -480,17 +480,31 @@ def extract_multi_fields_deterministic(text: str, form_fields: List[Dict[str, An
         if m:
             extracted["field_9004"] = m.group(1).strip(" .;,")
             
-    # 3. Giấy tờ nhân thân (field_9005)
+    # 3. Giấy tờ nhân thân (field_9005) — bắt buộc đúng 12 chữ số CCCD
     if "field_9005" in field_keys:
         m_edit = re.search(r"sửa\s*lại\s*(?:giấy\s*tờ\s*nhân\s*thân\s*(?:thành)?)\s*[:=]?\s*([^;\.]+)", text, re.IGNORECASE)
+        raw_cccd = None
         if m_edit and any(kw in m_edit.group(1).lower() for kw in ("căn cước", "cccd", "cmnd")):
-            extracted["field_9005"] = m_edit.group(1).strip(" .;,")
+            raw_cccd = m_edit.group(1).strip(" .;,")
         else:
-            m = re.search(r"(?:giấy\s*tờ\s*nhân\s*thân(?:\s*là)?\s*[:=]?\s*|(?<!\w)(?:cccd|cmnd|căn\s*cước\s*công\s*dân)\s*(?:số)?\s*[:=]?\s*)([a-zA-Z0-9\s]+?)(?=[;,\.]|(?:\s+địa\s*chỉ|\s+điện\s*thoại|$))", text, re.IGNORECASE)
+            m = re.search(r"(?:giấy\s*tờ\s*nhân\s*thân(?:\s*là)?\s*[:=]?\s*|(?<!\w)(?:cccd|cmnd|căn\s*cước\s*công\s*dân)\s*(?:số)?\s*[:=]?\s*)([a-zA-Z0-9\s\.\-]+?)(?=[;,\.]|(?:\s+địa\s*chỉ|\s+điện\s*thoại|$))", text, re.IGNORECASE)
             if m:
-                val = m.group(0).strip(" .;,")
-                val = re.sub(r"^giấy\s*tờ\s*nhân\s*thân(?:\s*là)?\s*[:=]?\s*", "", val, flags=re.IGNORECASE).strip(" .;,")
-                extracted["field_9005"] = val
+                raw_cccd = re.sub(
+                    r"^(?:giấy\s*tờ\s*nhân\s*thân|căn\s*cước(?:\s*công\s*dân)?|cccd|cmnd)(?:\s*là)?\s*(?:số)?\s*[:=]?\s*",
+                    "",
+                    m.group(0).strip(" .;,"),
+                    flags=re.IGNORECASE,
+                ).strip(" .;,")
+        if raw_cccd:
+            cleaned_cccd = re.sub(
+                r"^(?:căn\s*cước(?:\s*công\s*dân)?|cccd|cmnd)\s*(?:số)?\s*[:=]?\s*",
+                "",
+                raw_cccd,
+                flags=re.IGNORECASE,
+            )
+            cleaned_cccd = re.sub(r"[\s.\-]", "", cleaned_cccd)
+            if re.fullmatch(r"\d{12}", cleaned_cccd):
+                extracted["field_9005"] = cleaned_cccd
             
     # 4. Địa chỉ (field_9006)
     if "field_9006" in field_keys:

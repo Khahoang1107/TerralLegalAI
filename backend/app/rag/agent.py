@@ -85,7 +85,27 @@ _DOC_KEYWORDS = re.compile(
 
 _PHONE_RE = re.compile(r"^(0|\+84)[0-9]{8,10}$")
 
+_CCCD_RE = re.compile(r"^\d{12}$")
+
+_CCCD_PREFIX_RE = re.compile(
+    r"^(?:căn\s*cước(?:\s*công\s*dân)?|cccd|cmnd|số\s*định\s*danh)\s*(?:số)?\s*[:=]?\s*",
+    re.IGNORECASE | re.UNICODE,
+)
+
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _is_cccd_field(field_name: str) -> bool:
+    """Nhận diện trường nhập số CCCD / giấy tờ nhân thân (loại trừ ngày cấp, nơi cấp)."""
+    name = (field_name or "").lower()
+    if any(ex in name for ex in ("ngày cấp", "nơi cấp", "cơ quan cấp", "loại giấy tờ")):
+        return False
+    return any(kw in name for kw in ("cccd", "căn cước", "giấy tờ nhân thân", "số định danh", "cmnd"))
+
+
+def _clean_cccd_value(value: str) -> str:
+    stripped = _CCCD_PREFIX_RE.sub("", (value or "").strip())
+    return re.sub(r"[\s.\-]", "", stripped)
 
 
 def quick_validate_value(field: Dict[str, Any], value: str) -> bool:
@@ -103,6 +123,12 @@ def quick_validate_value(field: Dict[str, Any], value: str) -> bool:
     # Trường "địa chỉ": không được là tên tài liệu
     if "địa chỉ" in name:
         if _DOC_KEYWORDS.search(value):
+            return False
+
+    # Trường "CCCD" / "giấy tờ nhân thân": bắt buộc đúng 12 chữ số
+    if _is_cccd_field(name):
+        cleaned = _clean_cccd_value(value)
+        if not _CCCD_RE.match(cleaned):
             return False
 
     # Trường "số điện thoại": phải là dãy số đúng định dạng
@@ -174,6 +200,12 @@ def normalize_field_value(field: Dict[str, Any], value: str) -> str:
         # Chỉ giữ chữ số
         digits_only = re.sub(r"[^0-9]", "", value)
         return digits_only if digits_only else value
+
+    if _is_cccd_field(str(field.get("name") or "")):
+        cleaned_cccd = _clean_cccd_value(value)
+        if _CCCD_RE.match(cleaned_cccd):
+            return cleaned_cccd
+        return value
 
     if field_type == "string":
         normalized_name = _normalize_no_diacritic(str(field.get("name") or "")).lower()
@@ -453,6 +485,7 @@ user: {user_message}
 Nếu có "TRƯỜNG BẠN VỪA HỎI TRONG LƯỢT TRƯỚC", trước khi gán hãy kiểm tra:
 - Trường "Địa chỉ": câu trả lời PHẢI là địa chỉ thực (xã/phường, quận/huyện, tỉnh/thành). Nếu người dùng nhập tên tài liệu (bản sao, CCCD, sổ đỏ...) hoặc số điện thoại → KHÔNG gán, hỏi lại: "Bạn vui lòng cung cấp địa chỉ cụ thể (số nhà, xã/phường, quận/huyện, tỉnh) nhé?"
 - Trường "Số điện thoại": PHẢI là dãy số, bắt đầu bằng 0 hoặc +84, dài 10-11 chữ số. Nếu không phải → KHÔNG gán, hỏi lại.
+- Trường "Số CCCD" / "Giấy tờ nhân thân": PHẢI là dãy đúng 12 chữ số (không chấp nhận thiếu/thừa số hoặc chữ cái). Nếu không đủ 12 chữ số → KHÔNG gán, thông báo rõ cần nhập đúng 12 chữ số CCCD và hỏi lại.
 - Trường "Họ và tên": PHẢI là tên người (chữ cái, có thể có dấu). Nếu là tên tài liệu hay số → KHÔNG gán, hỏi lại.
 - Trường "Hộp điện tử" / Email: nếu người dùng cung cấp, phải có định dạng email (chứa @). Nếu họ nói "không có" → lưu "__SKIPPED__".
 - Các trường khác: dùng nhận thức thông thường để xét xem câu trả lời có phù hợp không.
