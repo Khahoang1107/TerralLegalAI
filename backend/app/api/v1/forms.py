@@ -3,6 +3,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from typing import List, Dict, Any, Optional
 import json
+import logging
 import asyncio
 import os
 import uuid
@@ -33,6 +34,7 @@ from backend.app.core.form_templates import resolve_template_path, writable_temp
 from backend.app.core.form_template_bindings import bound_template_stream, current_date_rule, normalize_docx_symbols
 
 router = APIRouter(prefix="/forms", tags=["Forms"])
+logger = logging.getLogger(__name__)
 
 
 def _validate_logic_groups(fields: List[Dict[str, Any]]) -> None:
