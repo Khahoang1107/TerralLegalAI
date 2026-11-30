@@ -82,37 +82,66 @@ def match_form_intent(question: str, available_forms: list) -> any:
 
     q_plain = _plain(question)
 
-    # Nếu câu hỏi chứa từ khóa tra cứu thông tin/thủ tục/quy định -> để RAG giải đáp
+    # Nếu câu hỏi mang ý định tra cứu thông tin/thủ tục/quy định -> để RAG giải đáp
     info_markers = [
-        "nhung gi", "can nhung giay to gi", "bao nhieu tien", "thue suat",
-        "nop o dau", "o dau", "bao lau", "mat bao lau", "thoi han", "quy dinh",
-        "co duoc khong", "la gi", "the nao", "huong dan thu tuc"
+        "nhung gi", "can nhung giay to", "can giay to", "giay to gi", "giay to nao",
+        "ho so gom", "ho so can", "can chuan bi", "thu tuc nao", "thu tuc gi",
+        "can lam gi", "phai lam gi", "dieu kien", "trinh tu", "cac buoc",
+        "bao nhieu", "thue suat", "nop o dau", "o dau", "bao lau", "mat bao lau",
+        "thoi han", "quy dinh", "co duoc khong", "co phai", "co can",
+        "la gi", "the nao", "ra sao", "huong dan thu tuc", "co quan nao",
+        "mau don nao", "dung mau nao",
     ]
     if any(m in q_plain for m in info_markers):
         return None
 
-    tax_keywords = [
+    # Yêu cầu có dấu hiệu hành động điền/tạo/kê khai biểu mẫu rõ ràng
+    form_action_cues = [
+        "dien", "ke khai", "khai thue", "khai phi nong nghiep", "khai truoc ba",
+        "giup toi khai", "muon khai", "can khai", "cho toi khai",
+        "lam don", "tao don", "viet don", "soan don",
+        "lam to khai", "tao to khai", "lap to khai", "soan to khai",
+        "tao bieu mau", "mo bieu mau", "hoan thien bieu mau",
+        "lam thue dat", "nop thue dat", "to khai", "mau 18", "mau so 18", "don so 18",
+    ]
+    if not any(cue in q_plain for cue in form_action_cues):
+        return None
+
+    # Nếu là câu hỏi có dấu '?' mà không có lệnh điền/tạo rõ ràng -> ưu tiên RAG
+    if "?" in question and not any(
+        cue in q_plain
+        for cue in ("dien", "tao don", "lam don", "tao to khai", "lam to khai", "giup toi khai", "ke khai", "khai thue")
+    ):
+        return None
+
+    tncn_keywords = [
+        "thu nhap ca nhan", "thua nhap ca nhan", "tncn", "03/bds", "bds-tncn",
+    ]
+    pnn_keywords = [
         "phi nong nghiep", "thue phi nong", "thue dat", "khai thue",
-        "ke khai thue", "to khai thue", "nop thue dat", "lam thue dat", "khai phi nong nghiep"
+        "ke khai thue", "to khai thue", "nop thue dat", "lam thue dat", "khai phi nong nghiep",
     ]
     transfer_keywords = [
         "bien dong", "mau 18", "mau so 18", "don so 18", "dang ky bien dong",
-        "sang ten", "chuyen nhuong", "tang cho", "doi so do", "cap doi so"
+        "sang ten", "chuyen nhuong", "tang cho", "doi so do", "cap doi so",
     ]
     registration_tax_keywords = [
-        "truoc ba", "le phi truoc ba", "khai truoc ba", "to khai truoc ba"
+        "truoc ba", "le phi truoc ba", "khai truoc ba", "to khai truoc ba",
     ]
 
     for f in available_forms:
         f_plain = _plain(f.name)
-        if "phi nong nghiep" in f_plain or "thue" in f_plain:
-            if any(k in q_plain for k in tax_keywords):
-                return f
-        if "bien dong" in f_plain or "18" in f_plain:
-            if any(k in q_plain for k in transfer_keywords):
+        if "thu nhap ca nhan" in f_plain or "thua nhap ca nhan" in f_plain or "tncn" in f_plain:
+            if any(k in q_plain for k in tncn_keywords):
                 return f
         if "truoc ba" in f_plain:
             if any(k in q_plain for k in registration_tax_keywords):
+                return f
+        if "phi nong nghiep" in f_plain:
+            if any(k in q_plain for k in pnn_keywords) and not any(k in q_plain for k in tncn_keywords):
+                return f
+        if "bien dong" in f_plain or "18" in f_plain:
+            if any(k in q_plain for k in transfer_keywords):
                 return f
 
     return None
