@@ -42,6 +42,11 @@ async def init_db():
         # Lightweight forward-compatible schema addition for the per-case RAG
         # evidence introduced after the initial evaluation table existed.
         await conn.execute(text("ALTER TABLE evaluation_case_results ADD COLUMN IF NOT EXISTS retrieved_contexts JSONB"))
+        await conn.execute(text("ALTER TABLE evaluation_case_results ADD COLUMN IF NOT EXISTS corrected_question TEXT"))
+        await conn.execute(text("ALTER TABLE evaluation_case_results ADD COLUMN IF NOT EXISTS corrected_answer TEXT"))
+        await conn.execute(text("ALTER TABLE evaluation_case_results ADD COLUMN IF NOT EXISTS expert_knowledge_id VARCHAR(36)"))
+        await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_expert_knowledge_active ON expert_knowledge(is_active)"))
+        await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_expert_knowledge_test_case ON expert_knowledge(test_case_id)"))
         # Chunk-level legal validity. PostgreSQL remains the source of truth;
         # Qdrant payloads are a derived search index.
         await conn.execute(text("ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS point VARCHAR(50)"))

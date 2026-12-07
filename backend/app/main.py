@@ -52,6 +52,7 @@ async def lifespan(app: FastAPI):
         host=settings.qdrant_host,
         port=settings.qdrant_port,
         collection_name=settings.qdrant_collection_name,
+        embedding_dim=settings.embedding_dimension,
     )
     # Model sẽ load một lần duy nhất tại đây
     emb = EmbeddingModel(
@@ -102,17 +103,33 @@ async def lifespan(app: FastAPI):
 
     app.state.bm25_warm_task = asyncio.create_task(warm_bm25_cache())
 
+    async def sync_expert_knowledge_startup() -> None:
+        """Ensure active expert-verified Q&A records in Postgres are synced to Qdrant."""
+        try:
+            from backend.app.core.database import AsyncSessionLocal
+            from backend.app.api.v1.evaluation import sync_all_expert_knowledge
+
+            async with AsyncSessionLocal() as session:
+                synced = await sync_all_expert_knowledge(session, app.state.rag_pipeline)
+                if synced:
+                    logger.info("🧠 Synced %s expert-verified knowledge record(s) into Qdrant", synced)
+        except Exception as exc:
+            logger.warning("Expert knowledge startup sync skipped (non-fatal): %s", exc)
+
+    app.state.expert_sync_task = asyncio.create_task(sync_expert_knowledge_startup())
+
     from backend.app.rag.agent import FormAgent
     app.state.form_agent = FormAgent()
     logger.info("✅ Form Agent initialized successfully.")
 
     yield
 
-    warm_task = getattr(app.state, "bm25_warm_task", None)
-    if warm_task and not warm_task.done():
-        warm_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await warm_task
+    for bg_task_name in ("bm25_warm_task", "expert_sync_task"):
+        bg_task = getattr(app.state, bg_task_name, None)
+        if bg_task and not bg_task.done():
+            bg_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await bg_task
     
     logger.info("👋 TerraLegalAI API shutting down...")
 

@@ -36,6 +36,13 @@ def _tokens(text: str) -> list[str]:
     return [token for token in re.findall(r"[\wđ]{2,}", normalised, flags=re.UNICODE) if token not in _STOP_WORDS]
 
 
+def _normalize_question(text: str) -> str:
+    """Normalize a Vietnamese question for exact/near-exact expert memory matching."""
+    normalised = unicodedata.normalize("NFC", text or "").lower()
+    cleaned = re.sub(r"[^\wđ\s]", " ", normalised, flags=re.UNICODE)
+    return " ".join(cleaned.split())
+
+
 @dataclass
 class RetrievedChunk:
     """Chunk được retrieve từ vector store."""
@@ -81,12 +88,12 @@ NHIỆM VỤ của bạn:
 - Tổng hợp đầy đủ nội dung cần thiết vào phần trả lời chính; không bắt người dùng phải mở trích dẫn mới hiểu được câu trả lời
 
 QUY TẮC bắt buộc:
-1. CHỈ trả lời dựa trên nội dung trong phần [TÀI LIỆU THAM KHẢO] bên dưới
+1. CHỈ trả lời dựa trên nội dung trong phần [TRI THỨC CHUẨN DO CHUYÊN GIA PHÁP LÝ HIỆU CHỈNH] (nếu có — luôn ưu tiên cao nhất) và phần [TÀI LIỆU THAM KHẢO] bên dưới
 2. KHÔNG bịa hoặc suy đoán thông tin không có trong tài liệu
 3. Nếu không tìm thấy thông tin: nói rõ "Tôi chưa tìm thấy thông tin này trong tài liệu hiện có"
 4. KHÔNG ghi nguồn chen giữa câu trả lời. Hệ thống giao diện sẽ tự hiển thị các nguồn tham khảo ở cuối câu trả lời
 5. Khi liệt kê hồ sơ/giấy tờ: dùng danh sách số thứ tự rõ ràng và liệt kê đầy đủ các mục tìm thấy trong tài liệu
-6. Diễn giải lại bằng lời của bạn, không chép nguyên văn các đoạn dài từ tài liệu
+6. Diễn giải lại bằng lời của bạn, không chép nguyên văn các đoạn dài từ tài liệu (ngoại trừ khi có tri thức chuyên gia hiệu chỉnh thì phải giữ đầy đủ các ý chính, số liệu và quy định chuyên gia đã chuẩn hóa)
 
 PHONG CÁCH trả lời:
 - Bắt đầu bằng câu trả lời trực tiếp
@@ -146,6 +153,13 @@ class RAGPipeline:
         self._cross_encoder = None
         self._cross_encoder_failed = False
         self._lexical_cache: dict[str, tuple[float, object, list[dict], list[list[str]]]] = {}
+        self._expert_cache: Optional[tuple[float, list[dict]]] = None
+
+    def invalidate_caches(self) -> None:
+        """Clear in-memory lexical and expert knowledge caches after updates."""
+        self._lexical_cache.clear()
+        self._expert_cache = None
+        logger.info("🧹 Invalidated RAG pipeline lexical & expert knowledge caches")
 
     def query(
         self,
@@ -215,8 +229,28 @@ class RAGPipeline:
             for r in raw_results
         ]
 
+        # ── Step 3b: Retrieve Expert-Verified Knowledge (Human-in-the-Loop) ──
+        expert_records = self._retrieve_expert_knowledge(
+            question=question,
+            expanded_query=expanded_query,
+            expanded_query_vector=query_vector,
+        )
+        expert_chunks = [
+            RetrievedChunk(
+                text=r["text"],
+                score=r["score"],
+                source_name=r["source_name"],
+                article=r.get("article", "Chuyên gia hiệu chỉnh"),
+                clause=r.get("clause", ""),
+                field_type="expert_verified",
+                procedure_type=r.get("procedure_type", "all"),
+                validity_status="Còn hiệu lực",
+            )
+            for r in expert_records
+        ]
+
         # ── Step 4: Kiểm tra nếu không tìm thấy gì ───────────────────
-        if not retrieved_chunks:
+        if not retrieved_chunks and not expert_chunks:
             logger.warning(f"Không tìm thấy chunk nào cho query: {question}")
             return RAGResponse(
                 answer=FALLBACK_RESPONSE,
@@ -230,16 +264,19 @@ class RAGPipeline:
             )
 
         # ── Step 5: Rerank (simple score-based, upgrade sang cross-encoder sau) ──
-        top_chunks = self._rerank(question, retrieved_chunks)
+        legal_top_chunks = self._rerank(question, retrieved_chunks) if retrieved_chunks else []
+        top_chunks = expert_chunks + legal_top_chunks
         rerank_ms = int((time.perf_counter() - stage_started) * 1000)
         stage_started = time.perf_counter()
 
         # ── Step 6: Build context + prompt ───────────────────────────
-        context_text = self._build_context(top_chunks)
+        context_text = self._build_context(legal_top_chunks) if legal_top_chunks else ""
+        expert_context = self._build_expert_context(expert_records) if expert_records else ""
         messages = self._build_messages(
             question=question,
             context=context_text,
             chat_history=chat_history or [],
+            expert_context=expert_context,
         )
 
         # ── Step 7: Call LLM ──────────────────────────────────────────
@@ -557,6 +594,150 @@ Câu hỏi đã viết lại:"""
 
         return sorted(merged.values(), key=lambda item: item["score"], reverse=True)[:max(top_k, self.reranker_top_k)]
 
+    def _load_expert_records(self) -> list[dict]:
+        """Load cached expert-verified Q&A records from Qdrant (short TTL, invalidated on edit)."""
+        if not hasattr(self.vector_store, "scroll_expert_knowledge"):
+            return []
+        now = time.time()
+        if self._expert_cache is not None and now - self._expert_cache[0] < 600:
+            return self._expert_cache[1]
+        try:
+            records = self.vector_store.scroll_expert_knowledge()
+            if not isinstance(records, list):
+                return []
+            self._expert_cache = (now, records)
+            return records
+        except Exception as exc:
+            logger.debug("Expert knowledge scroll unavailable: %s", exc)
+            return []
+
+    def _retrieve_expert_knowledge(
+        self,
+        question: str,
+        expanded_query: str,
+        expanded_query_vector: list[float],
+        top_k: int = 2,
+    ) -> list[dict]:
+        """
+        Truy xuất tri thức đã được chuyên gia pháp lý hiệu chỉnh.
+        Kết hợp:
+          1) Khớp câu hỏi chuẩn hóa (exact / high Jaccard overlap) -> ưu tiên tuyệt đối
+          2) Khớp ngữ nghĩa dense vector (Qdrant expert_knowledge) + kiểm tra chồng lấp từ khóa
+             để tránh false positive trên câu hỏi không liên quan.
+        """
+        if not hasattr(self.vector_store, "search_expert_knowledge"):
+            return []
+
+        cached_records = self._load_expert_records()
+        # Allow direct vector-store mocking in unit tests even when scroll returns empty
+        has_search_fn = callable(getattr(self.vector_store, "search_expert_knowledge", None))
+        if not cached_records and not has_search_fn:
+            return []
+
+        norm_q = _normalize_question(question)
+        q_tokens = set(_tokens(question))
+        candidates: dict[str, dict] = {}
+
+        # 1. Exact & question-level lexical match over cached expert records
+        for rec in cached_records:
+            rec_id = rec.get("expert_id") or rec.get("chunk_id") or rec.get("question", "")
+            rec_norm_q = _normalize_question(rec.get("question", ""))
+            rec_q_tokens = set(_tokens(rec.get("question", "")))
+            if not rec_id:
+                continue
+
+            if norm_q and rec_norm_q and norm_q == rec_norm_q:
+                candidates[rec_id] = {**rec, "score": 1.0, "match_tier": "exact"}
+                continue
+
+            if q_tokens and rec_q_tokens:
+                shared_q = len(q_tokens & rec_q_tokens)
+                jaccard = shared_q / len(q_tokens | rec_q_tokens)
+                containment = shared_q / min(len(q_tokens), len(rec_q_tokens))
+                if jaccard >= 0.65 or (containment >= 0.85 and shared_q >= 3):
+                    score = round(min(0.98, 0.88 + 0.10 * jaccard), 4)
+                    candidates[rec_id] = {**rec, "score": score, "match_tier": "direct"}
+
+        # 2. Semantic dense search in Qdrant expert_knowledge collection
+        raw_vector = expanded_query_vector
+        if cached_records and expanded_query != question:
+            try:
+                raw_vector = self.embedding_model.encode_single(question)
+            except Exception:
+                raw_vector = expanded_query_vector
+
+        dense_hits: list[dict] = []
+        try:
+            res = self.vector_store.search_expert_knowledge(
+                query_vector=raw_vector,
+                top_k=3,
+                score_threshold=0.72,
+            )
+            if isinstance(res, list):
+                dense_hits = res
+        except Exception as exc:
+            logger.debug("Expert knowledge dense search skipped: %s", exc)
+
+        for hit in dense_hits:
+            rec_id = hit.get("expert_id") or hit.get("chunk_id") or hit.get("question", "")
+            if not rec_id:
+                continue
+            dense_score = float(hit.get("score", 0.0))
+            rec_norm_q = _normalize_question(hit.get("question", ""))
+            rec_all_tokens = set(_tokens(f"{hit.get('question', '')} {hit.get('improved_answer', '')}"))
+            shared_all = len(q_tokens & rec_all_tokens) if q_tokens else 0
+            overlap_ratio = (shared_all / len(q_tokens)) if q_tokens else 0.0
+
+            if norm_q and rec_norm_q and norm_q == rec_norm_q:
+                tier = "exact"
+                final_score = 1.0
+            elif dense_score >= 0.87:
+                tier = "direct"
+                final_score = dense_score
+            elif dense_score >= 0.78 and shared_all >= 2 and overlap_ratio >= 0.25:
+                tier = "related"
+                final_score = dense_score
+            else:
+                continue
+
+            existing = candidates.get(rec_id)
+            if existing is None or final_score > existing.get("score", 0.0):
+                candidates[rec_id] = {**hit, "score": final_score, "match_tier": tier}
+
+        if not candidates:
+            return []
+
+        ranked = sorted(candidates.values(), key=lambda x: x.get("score", 0.0), reverse=True)[:top_k]
+        logger.info(
+            "🧠 Matched %s expert-verified knowledge item(s) for query '%s' (top_tier=%s, top_score=%.3f)",
+            len(ranked),
+            question[:60],
+            ranked[0].get("match_tier"),
+            ranked[0].get("score", 0.0),
+        )
+        return ranked
+
+    def _build_expert_context(self, expert_records: list[dict]) -> str:
+        """Format matched expert-improved Q&A entries as high-priority prompt guidance."""
+        parts = []
+        for i, rec in enumerate(expert_records, 1):
+            tier_label = (
+                "KHỚP TRỰC TIẾP CÂU HỎI"
+                if rec.get("match_tier") in ("exact", "direct")
+                else "NỘI DUNG LIÊN QUAN ĐÃ HIỆU CHỈNH"
+            )
+            block = [
+                f"--- Tri thức Chuyên gia #{i} [{tier_label}] ---",
+                f"Câu hỏi đã hiệu chỉnh: {rec.get('question', '')}",
+                f"Đáp án chuẩn do chuyên gia điều chỉnh: {rec.get('improved_answer', '')}",
+            ]
+            if rec.get("source_doc"):
+                block.append(f"Căn cứ pháp lý chuyên gia chỉ định: {rec['source_doc']}")
+            if rec.get("expert_note"):
+                block.append(f"Lưu ý của chuyên gia khi trả lời: {rec['expert_note']}")
+            parts.append("\n".join(block))
+        return "\n\n".join(parts)
+
     def _build_context(self, chunks: list[RetrievedChunk]) -> str:
         """Ghép chunks thành context block cho prompt."""
         parts = []
@@ -581,22 +762,42 @@ Câu hỏi đã viết lại:"""
         question: str,
         context: str,
         chat_history: list[dict],
+        expert_context: str = "",
     ) -> list[dict]:
-        """Build message list cho OpenAI API."""
+        """Build message list cho LLM API."""
         messages = [{"role": "system", "content": SYSTEM_PROMPT}]
 
         # Thêm lịch sử hội thoại (tối đa 6 tin nhắn gần nhất)
         if chat_history:
             messages.extend(chat_history[-6:])
 
-        # Thêm context + câu hỏi
-        user_content = f"""[TÀI LIỆU THAM KHẢO]
-{context}
+        sections: list[str] = []
+        if expert_context:
+            sections.append(
+                "[TRI THỨC CHUẨN DO CHUYÊN GIA PHÁP LÝ HIỆU CHỈNH — ƯU TIÊN CAO NHẤT]\n"
+                f"{expert_context}"
+            )
+        if context:
+            sections.append(f"[TÀI LIỆU THAM KHẢO]\n{context}")
+
+        expert_rules = ""
+        if expert_context:
+            expert_rules = (
+                "\nQUY TẮC ƯU TIÊN TRI THỨC CHUYÊN GIA:\n"
+                "- Hệ thống đã có nội dung được Chuyên gia pháp lý trực tiếp cải thiện và phê duyệt ở trên.\n"
+                "- Nếu câu hỏi của người dân trùng khớp hoặc cùng nội dung với câu hỏi đã hiệu chỉnh: "
+                "BẮT BUỘC trả lời bám sát đầy đủ nội dung, số liệu, quy định và định hướng mà chuyên gia đã điều chỉnh; "
+                "không được trả lời trái ngược hoặc bỏ sót điểm chuyên gia đã sửa.\n"
+                "- Nếu câu hỏi liên quan một phần: LUÔN ưu tiên nội dung chuyên gia đã điều chỉnh cho phần liên quan, "
+                "đồng thời kết hợp bổ sung chi tiết từ [TÀI LIỆU THAM KHẢO].\n"
+            )
+
+        user_content = f"""{chr(10).join(sections)}
 
 [CÂU HỎI CỦA NGƯỜI DÂN]
 {question}
-
-Hãy trả lời câu hỏi trên dựa vào tài liệu tham khảo.
+{expert_rules}
+Hãy trả lời câu hỏi trên dựa vào nội dung đã cung cấp.
 Nếu một nguồn được đánh dấu “Đã sửa đổi bổ sung” hoặc “Đã sửa đổi một phần”, không được khẳng định riêng
 nội dung của nguồn đó còn nguyên hiệu lực; phải ưu tiên văn bản mới hơn trong
 context và nêu rõ cần đối chiếu văn bản sửa đổi khi phạm vi sửa đổi chưa rõ.
@@ -763,7 +964,7 @@ Hãy tóm tắt và diễn giải lại nội dung pháp lý bằng lời dễ h
         for chunk in chunks:
             chunk_terms = set(_tokens(chunk.text))
             support = len(answer_terms & chunk_terms) / max(len(answer_terms), 1)
-            if support >= 0.08:
+            if support >= 0.08 or (chunk.field_type == "expert_verified" and chunk.score >= 0.85):
                 supported.append((chunk, support))
         # Keep one provenance item when the answer is a very short paraphrase.
         if not supported and chunks:

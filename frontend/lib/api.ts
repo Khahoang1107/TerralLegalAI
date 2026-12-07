@@ -147,6 +147,8 @@ export interface TestCase {
   source_doc?: string;
   field_type?: string;
   level?: number;
+  is_taught_to_ai?: boolean;
+  expert_knowledge_id?: string | null;
   created_at: string;
 }
 
@@ -158,6 +160,7 @@ export interface TestCaseCreate {
   source_doc?: string;
   field_type?: string;
   level?: number;
+  teach_ai?: boolean;
 }
 
 export interface EvaluationRun {
@@ -182,10 +185,67 @@ export interface EvaluationRunRequest {
 }
 
 export interface EvaluationCaseResult {
-  id: string; question: string; expected_answer: string; actual_answer: string;
-  answer_similarity?: number; grounding_score?: number; auto_status: string;
-  manual_status: "pending" | "pass" | "fail"; manual_note?: string;
+  id: string;
+  test_case_id?: string;
+  question: string;
+  expected_answer: string;
+  actual_answer: string;
+  answer_similarity?: number;
+  grounding_score?: number;
+  auto_status: string;
+  manual_status: "pending" | "pass" | "fail";
+  manual_note?: string;
+  corrected_question?: string | null;
+  corrected_answer?: string | null;
+  expert_knowledge_id?: string | null;
+  source_doc?: string | null;
+  procedure_group?: string | null;
   retrieved_contexts: string[];
+}
+
+export interface ExpertKnowledgeItem {
+  id: string;
+  test_case_id?: string | null;
+  case_result_id?: string | null;
+  question: string;
+  improved_answer: string;
+  source_doc?: string | null;
+  procedure_group?: string | null;
+  expert_note?: string | null;
+  is_active: boolean;
+  qdrant_point_id?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExpertKnowledgeCreate {
+  question: string;
+  improved_answer: string;
+  source_doc?: string;
+  procedure_group?: string;
+  expert_note?: string;
+  test_case_id?: string;
+  case_result_id?: string;
+  is_active?: boolean;
+}
+
+export interface ExpertKnowledgeUpdate {
+  question?: string;
+  improved_answer?: string;
+  source_doc?: string;
+  procedure_group?: string;
+  expert_note?: string;
+  is_active?: boolean;
+}
+
+export interface ManualReviewPayload {
+  status: "pass" | "fail" | "pending";
+  note?: string;
+  corrected_question?: string;
+  corrected_answer?: string;
+  source_doc?: string;
+  teach_ai?: boolean;
+  update_test_case?: boolean;
 }
 
 // ─── Auth types ───────────────────────────────────────────────────
@@ -535,8 +595,55 @@ export const evaluationApi = {
   async getResultCases(runId: string): Promise<{ items: EvaluationCaseResult[]; total: number }> {
     const { data } = await client.get(`/evaluation/results/${runId}/cases`); return data;
   },
-  async reviewResultCase(id: string, status: "pass" | "fail" | "pending", note = ""): Promise<void> {
-    await client.put(`/evaluation/results/cases/${id}/review`, { status, note });
+  async reviewResultCase(
+    id: string,
+    statusOrPayload: "pass" | "fail" | "pending" | ManualReviewPayload,
+    note = "",
+  ): Promise<{
+    id: string;
+    manual_status: string;
+    manual_note?: string;
+    corrected_question?: string | null;
+    corrected_answer?: string | null;
+    expert_knowledge_id?: string | null;
+    taught_ai?: boolean;
+    synced_qdrant?: boolean;
+  }> {
+    const body =
+      typeof statusOrPayload === "string"
+        ? { status: statusOrPayload, note }
+        : statusOrPayload;
+    const { data } = await client.put(`/evaluation/results/cases/${id}/review`, body);
+    return data;
+  },
+  async getExpertKnowledge(activeOnly = false): Promise<ExpertKnowledgeItem[]> {
+    const { data } = await client.get<ExpertKnowledgeItem[]>("/evaluation/expert-knowledge", {
+      params: activeOnly ? { active_only: true } : undefined,
+    });
+    return data;
+  },
+  async createExpertKnowledge(payload: ExpertKnowledgeCreate): Promise<ExpertKnowledgeItem> {
+    const { data } = await client.post<ExpertKnowledgeItem>("/evaluation/expert-knowledge", payload);
+    return data;
+  },
+  async updateExpertKnowledge(
+    id: string,
+    payload: ExpertKnowledgeUpdate,
+  ): Promise<ExpertKnowledgeItem> {
+    const { data } = await client.put<ExpertKnowledgeItem>(
+      `/evaluation/expert-knowledge/${id}`,
+      payload,
+    );
+    return data;
+  },
+  async deleteExpertKnowledge(id: string): Promise<void> {
+    await client.delete(`/evaluation/expert-knowledge/${id}`);
+  },
+  async syncExpertKnowledge(): Promise<{ synced: number; message: string }> {
+    const { data } = await client.post<{ synced: number; message: string }>(
+      "/evaluation/expert-knowledge/sync",
+    );
+    return data;
   },
   async getOverview(): Promise<any> {
     const { data } = await client.get("/reports/overview");

@@ -10,6 +10,7 @@ Endpoints:
   GET    /api/v1/evaluation/results           — Kết quả đánh giá
   GET    /api/v1/evaluation/results/{id}      — Chi tiết một lần đánh giá
 """
+import asyncio
 import logging
 import uuid
 import csv
@@ -19,12 +20,18 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, UploadFile, File
 from pydantic import BaseModel, Field
-from sqlalchemy import select, func, or_
+from sqlalchemy import select, func, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.core.cache import clear_rag_cache
 from backend.app.core.database import get_db
 from backend.app.core.security import get_current_user
-from backend.app.models.evaluation import EvaluationRun, TestCase, EvaluationCaseResult
+from backend.app.models.evaluation import (
+    EvaluationRun,
+    TestCase,
+    EvaluationCaseResult,
+    ExpertKnowledge,
+)
 from backend.app.models.user import User
 
 router = APIRouter()
@@ -41,6 +48,7 @@ class TestCaseCreate(BaseModel):
     source_doc: Optional[str] = Field(None, description="Tài liệu nguồn: VD 'QĐ 1085/QĐ-UBND'")
     field_type: Optional[str] = Field(None, description="Loại nội dung: thanh_phan_ho_so | thoi_han | ...")
     level: Optional[int] = Field(None, ge=1, le=4, description="Mức độ khó: 1=dễ, 4=khó")
+    teach_ai: bool = Field(False, description="Đồng bộ ngay vào bộ nhớ tri thức chuyên gia để AI học")
 
 
 class TestCaseResponse(BaseModel):
@@ -52,6 +60,8 @@ class TestCaseResponse(BaseModel):
     source_doc: Optional[str]
     field_type: Optional[str]
     level: Optional[int]
+    is_taught_to_ai: bool = False
+    expert_knowledge_id: Optional[str] = None
     created_at: str
 
     model_config = {"from_attributes": True}
@@ -81,7 +91,10 @@ class EvaluationRunRequest(BaseModel):
 
 
 class TestCaseUpdate(TestCaseCreate):
-    pass
+    teach_ai: Optional[bool] = Field(
+        None,
+        description="True=cho AI học/cập nhật, False=tắt học AI, None=giữ nguyên trạng thái hiện tại",
+    )
 
 
 class TestCaseBulkDelete(BaseModel):
@@ -91,6 +104,151 @@ class TestCaseBulkDelete(BaseModel):
 class ManualReviewRequest(BaseModel):
     status: str = Field(..., pattern="^(pass|fail|pending)$")
     note: str = Field("", max_length=4000)
+    corrected_question: Optional[str] = Field(None, max_length=4000)
+    corrected_answer: Optional[str] = Field(None, max_length=12000)
+    source_doc: Optional[str] = Field(None, max_length=300)
+    teach_ai: bool = Field(False, description="Đồng bộ câu trả lời cải thiện vào tri thức AI")
+    update_test_case: bool = Field(False, description="Cập nhật lại TestCase gốc trong ngân hàng")
+
+
+class ExpertKnowledgeCreate(BaseModel):
+    question: str = Field(..., min_length=5, max_length=4000)
+    improved_answer: str = Field(..., min_length=5, max_length=12000)
+    source_doc: Optional[str] = Field(None, max_length=300)
+    procedure_group: Optional[str] = Field(None, max_length=50)
+    expert_note: Optional[str] = Field(None, max_length=4000)
+    test_case_id: Optional[str] = None
+    case_result_id: Optional[str] = None
+    is_active: bool = True
+
+
+class ExpertKnowledgeUpdate(BaseModel):
+    question: Optional[str] = Field(None, min_length=5, max_length=4000)
+    improved_answer: Optional[str] = Field(None, min_length=5, max_length=12000)
+    source_doc: Optional[str] = Field(None, max_length=300)
+    procedure_group: Optional[str] = Field(None, max_length=50)
+    expert_note: Optional[str] = Field(None, max_length=4000)
+    is_active: Optional[bool] = None
+
+
+class ExpertKnowledgeResponse(BaseModel):
+    id: str
+    test_case_id: Optional[str] = None
+    case_result_id: Optional[str] = None
+    question: str
+    improved_answer: str
+    source_doc: Optional[str] = None
+    procedure_group: Optional[str] = None
+    expert_note: Optional[str] = None
+    is_active: bool
+    qdrant_point_id: Optional[str] = None
+    created_at: str
+    updated_at: str
+
+
+# ─── Expert Knowledge Qdrant Sync Helpers ─────────────────────────
+
+def _sync_expert_record_blocking(record: ExpertKnowledge, pipeline: Any) -> Optional[str]:
+    """Embed and upsert (or delete) one ExpertKnowledge record in Qdrant."""
+    if pipeline is None or not hasattr(pipeline, "vector_store"):
+        return None
+    vs = pipeline.vector_store
+    if not record.is_active:
+        vs.delete_expert_knowledge(record.id)
+        if hasattr(pipeline, "invalidate_caches"):
+            pipeline.invalidate_caches()
+        return None
+
+    passage = vs.build_expert_passage(
+        question=record.question,
+        improved_answer=record.improved_answer,
+        source_doc=record.source_doc or "",
+        expert_note=record.expert_note or "",
+    )
+    vectors = pipeline.embedding_model.encode([passage])
+    vector = vectors[0] if vectors else []
+    point_id = vs.upsert_expert_knowledge(
+        record_id=record.id,
+        question=record.question,
+        improved_answer=record.improved_answer,
+        vector=vector,
+        source_doc=record.source_doc or "",
+        procedure_group=record.procedure_group or "all",
+        expert_note=record.expert_note or "",
+    )
+    if hasattr(pipeline, "invalidate_caches"):
+        pipeline.invalidate_caches()
+    return point_id
+
+
+async def sync_expert_knowledge_record(
+    record: ExpertKnowledge,
+    pipeline: Any,
+    *,
+    clear_cache: bool = True,
+) -> bool:
+    """Sync one ExpertKnowledge record to Qdrant and clear RAG response cache."""
+    synced = False
+    if pipeline is not None:
+        try:
+            point_id = await asyncio.to_thread(_sync_expert_record_blocking, record, pipeline)
+            record.qdrant_point_id = point_id
+            synced = True
+        except Exception as exc:
+            logger.warning("Failed syncing expert knowledge %s to Qdrant: %s", record.id, exc)
+    if clear_cache:
+        await clear_rag_cache()
+    return synced
+
+
+async def delete_expert_knowledge_from_qdrant(record_id: str, pipeline: Any) -> None:
+    """Remove an ExpertKnowledge point from Qdrant and invalidate caches."""
+    if pipeline is not None and hasattr(pipeline, "vector_store"):
+        try:
+            def _delete():
+                pipeline.vector_store.delete_expert_knowledge(record_id)
+                if hasattr(pipeline, "invalidate_caches"):
+                    pipeline.invalidate_caches()
+
+            await asyncio.to_thread(_delete)
+        except Exception as exc:
+            logger.warning("Failed deleting expert knowledge %s from Qdrant: %s", record_id, exc)
+    await clear_rag_cache()
+
+
+async def sync_all_expert_knowledge(db: AsyncSession, pipeline: Any) -> int:
+    """Ensure all active ExpertKnowledge records in PostgreSQL are indexed in Qdrant."""
+    if pipeline is None:
+        return 0
+    rows = (
+        await db.execute(select(ExpertKnowledge).where(ExpertKnowledge.is_active == True))
+    ).scalars().all()
+    if not rows:
+        return 0
+    synced_count = 0
+    for rec in rows:
+        ok = await sync_expert_knowledge_record(rec, pipeline, clear_cache=False)
+        if ok:
+            synced_count += 1
+    await db.commit()
+    return synced_count
+
+
+def _serialize_expert_knowledge(rec: ExpertKnowledge) -> ExpertKnowledgeResponse:
+    return ExpertKnowledgeResponse(
+        id=rec.id,
+        test_case_id=rec.test_case_id,
+        case_result_id=rec.case_result_id,
+        question=rec.question,
+        improved_answer=rec.improved_answer,
+        source_doc=rec.source_doc,
+        procedure_group=rec.procedure_group,
+        expert_note=rec.expert_note,
+        is_active=bool(rec.is_active),
+        qdrant_point_id=rec.qdrant_point_id,
+        created_at=(rec.created_at or datetime.utcnow()).isoformat(),
+        updated_at=(rec.updated_at or rec.created_at or datetime.utcnow()).isoformat(),
+    )
 
 
 # ─── Background: Run Evaluation ───────────────────────────────────
@@ -228,6 +386,18 @@ async def list_test_cases(
 
     result = await db.execute(stmt)
     cases = result.scalars().all()
+
+    # Map active ExpertKnowledge entries by test_case_id
+    ek_rows = (
+        await db.execute(
+            select(ExpertKnowledge.id, ExpertKnowledge.test_case_id).where(
+                ExpertKnowledge.test_case_id.is_not(None),
+                ExpertKnowledge.is_active == True,
+            )
+        )
+    ).all()
+    ek_by_tc = {tc_id: ek_id for ek_id, tc_id in ek_rows}
+
     return [
         TestCaseResponse(
             id=tc.id,
@@ -238,6 +408,8 @@ async def list_test_cases(
             source_doc=tc.source_doc,
             field_type=tc.field_type,
             level=tc.level,
+            is_taught_to_ai=tc.id in ek_by_tc,
+            expert_knowledge_id=ek_by_tc.get(tc.id),
             created_at=tc.created_at.isoformat(),
         )
         for tc in cases
@@ -247,10 +419,11 @@ async def list_test_cases(
 @router.post("/evaluation/test-cases", response_model=TestCaseResponse, status_code=201)
 async def create_test_case(
     payload: TestCaseCreate,
+    req: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Thêm test case mới vào bộ kiểm thử."""
+    """Thêm test case mới vào bộ kiểm thử (tùy chọn cho AI học ngay)."""
     if current_user.role not in ("admin",):
         raise HTTPException(status_code=403, detail="Chỉ admin mới được thêm test case")
 
@@ -265,6 +438,25 @@ async def create_test_case(
         level=payload.level,
     )
     db.add(tc)
+
+    ek_id: Optional[str] = None
+    if payload.teach_ai:
+        ek = ExpertKnowledge(
+            id=str(uuid.uuid4()),
+            test_case_id=tc.id,
+            question=tc.question,
+            improved_answer=tc.expected_answer,
+            source_doc=tc.source_doc,
+            procedure_group=tc.procedure_group,
+            is_active=True,
+            created_by=str(current_user.id),
+            updated_by=str(current_user.id),
+        )
+        db.add(ek)
+        await db.flush()
+        await sync_expert_knowledge_record(ek, getattr(req.app.state, "rag_pipeline", None))
+        ek_id = ek.id
+
     await db.commit()
     await db.refresh(tc)
 
@@ -277,6 +469,8 @@ async def create_test_case(
         source_doc=tc.source_doc,
         field_type=tc.field_type,
         level=tc.level,
+        is_taught_to_ai=ek_id is not None,
+        expert_knowledge_id=ek_id,
         created_at=tc.created_at.isoformat(),
     )
 
@@ -286,10 +480,11 @@ async def clear_all_test_cases(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Xóa tất cả test cases và các lần chạy đánh giá."""
+    """Xóa tất cả test cases và các lần chạy đánh giá (giữ nguyên tri thức AI đã học)."""
     if current_user.role not in ("admin",):
         raise HTTPException(status_code=403, detail="Chỉ admin mới được xóa test cases")
     from sqlalchemy import delete
+    await db.execute(update(ExpertKnowledge).values(test_case_id=None, case_result_id=None))
     await db.execute(delete(EvaluationCaseResult))
     await db.execute(delete(EvaluationRun))
     result = await db.execute(delete(TestCase))
@@ -311,6 +506,11 @@ async def bulk_delete_test_cases(
         return {"message": "Không có câu hỏi nào được chọn", "deleted": 0}
 
     from sqlalchemy import delete
+    await db.execute(
+        update(ExpertKnowledge)
+        .where(ExpertKnowledge.test_case_id.in_(payload.ids))
+        .values(test_case_id=None)
+    )
     # Xóa kết quả đánh giá liên quan trước để tránh lỗi Foreign Key
     await db.execute(
         delete(EvaluationCaseResult).where(EvaluationCaseResult.test_case_id.in_(payload.ids))
@@ -338,6 +538,11 @@ async def delete_test_case(
 
     from sqlalchemy import delete
     await db.execute(
+        update(ExpertKnowledge)
+        .where(ExpertKnowledge.test_case_id == test_case_id)
+        .values(test_case_id=None)
+    )
+    await db.execute(
         delete(EvaluationCaseResult).where(EvaluationCaseResult.test_case_id == test_case_id)
     )
     await db.delete(tc)
@@ -345,16 +550,77 @@ async def delete_test_case(
 
 
 @router.put("/evaluation/test-cases/{test_case_id}", response_model=TestCaseResponse)
-async def update_test_case(test_case_id: str, payload: TestCaseUpdate, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+async def update_test_case(
+    test_case_id: str,
+    payload: TestCaseUpdate,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     if current_user.role != "admin":
         raise HTTPException(status_code=403, detail="Chỉ admin mới được sửa test case")
     tc = await db.scalar(select(TestCase).where(TestCase.id == test_case_id))
     if not tc:
         raise HTTPException(status_code=404, detail="Không tìm thấy test case")
-    for field, value in payload.model_dump().items():
+
+    data = payload.model_dump(exclude={"teach_ai"})
+    for field, value in data.items():
         setattr(tc, field, value)
-    await db.commit(); await db.refresh(tc)
-    return TestCaseResponse(id=tc.id, question=tc.question, expected_answer=tc.expected_answer, procedure_group=tc.procedure_group, intent=tc.intent, source_doc=tc.source_doc, field_type=tc.field_type, level=tc.level, created_at=tc.created_at.isoformat())
+
+    existing_ek = await db.scalar(
+        select(ExpertKnowledge).where(ExpertKnowledge.test_case_id == tc.id)
+    )
+    ek_id: Optional[str] = existing_ek.id if (existing_ek and existing_ek.is_active) else None
+
+    if payload.teach_ai is False:
+        if existing_ek is not None and existing_ek.is_active:
+            existing_ek.is_active = False
+            existing_ek.updated_by = str(current_user.id)
+            existing_ek.updated_at = datetime.utcnow()
+            await db.flush()
+            await sync_expert_knowledge_record(existing_ek, getattr(req.app.state, "rag_pipeline", None))
+        ek_id = None
+    elif payload.teach_ai is True or (payload.teach_ai is None and existing_ek and existing_ek.is_active):
+        if existing_ek is None:
+            existing_ek = ExpertKnowledge(
+                id=str(uuid.uuid4()),
+                test_case_id=tc.id,
+                question=tc.question,
+                improved_answer=tc.expected_answer,
+                source_doc=tc.source_doc,
+                procedure_group=tc.procedure_group,
+                is_active=True,
+                created_by=str(current_user.id),
+                updated_by=str(current_user.id),
+            )
+            db.add(existing_ek)
+        else:
+            existing_ek.question = tc.question
+            existing_ek.improved_answer = tc.expected_answer
+            existing_ek.source_doc = tc.source_doc
+            existing_ek.procedure_group = tc.procedure_group
+            existing_ek.is_active = True
+            existing_ek.updated_by = str(current_user.id)
+            existing_ek.updated_at = datetime.utcnow()
+        await db.flush()
+        await sync_expert_knowledge_record(existing_ek, getattr(req.app.state, "rag_pipeline", None))
+        ek_id = existing_ek.id
+
+    await db.commit()
+    await db.refresh(tc)
+    return TestCaseResponse(
+        id=tc.id,
+        question=tc.question,
+        expected_answer=tc.expected_answer,
+        procedure_group=tc.procedure_group,
+        intent=tc.intent,
+        source_doc=tc.source_doc,
+        field_type=tc.field_type,
+        level=tc.level,
+        is_taught_to_ai=ek_id is not None,
+        expert_knowledge_id=ek_id,
+        created_at=tc.created_at.isoformat(),
+    )
 
 
 @router.post("/evaluation/test-cases/import")
@@ -479,25 +745,299 @@ async def list_evaluation_results(
 
 
 @router.get("/evaluation/results/{run_id}/cases")
-async def list_evaluation_case_results(run_id: str, status: Optional[str] = None, page: int = 1, page_size: int = 25, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+async def list_evaluation_case_results(
+    run_id: str,
+    status: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 100,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     stmt = select(EvaluationCaseResult).where(EvaluationCaseResult.run_id == run_id)
     if status:
         stmt = stmt.where(EvaluationCaseResult.manual_status == status)
     total = await db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-    rows = (await db.execute(stmt.order_by(EvaluationCaseResult.created_at.desc()).offset((max(page, 1)-1)*min(max(page_size, 10), 100)).limit(min(max(page_size, 10), 100)))).scalars().all()
-    return {"items": [{"id": row.id, "question": row.question, "expected_answer": row.expected_answer, "actual_answer": row.actual_answer, "answer_similarity": row.answer_similarity, "grounding_score": row.grounding_score, "retrieved_contexts": row.retrieved_contexts or [], "auto_status": row.auto_status, "manual_status": row.manual_status, "manual_note": row.manual_note} for row in rows], "total": total}
+    rows = (
+        await db.execute(
+            stmt.order_by(EvaluationCaseResult.created_at.desc())
+            .offset((max(page, 1) - 1) * min(max(page_size, 10), 200))
+            .limit(min(max(page_size, 10), 200))
+        )
+    ).scalars().all()
+
+    tc_ids = [r.test_case_id for r in rows if r.test_case_id]
+    tc_map: dict[str, TestCase] = {}
+    if tc_ids:
+        tcs = (await db.execute(select(TestCase).where(TestCase.id.in_(tc_ids)))).scalars().all()
+        tc_map = {t.id: t for t in tcs}
+
+    return {
+        "items": [
+            {
+                "id": row.id,
+                "test_case_id": row.test_case_id,
+                "question": row.question,
+                "expected_answer": row.expected_answer,
+                "actual_answer": row.actual_answer,
+                "answer_similarity": row.answer_similarity,
+                "grounding_score": row.grounding_score,
+                "retrieved_contexts": row.retrieved_contexts or [],
+                "auto_status": row.auto_status,
+                "manual_status": row.manual_status,
+                "manual_note": row.manual_note,
+                "corrected_question": row.corrected_question,
+                "corrected_answer": row.corrected_answer,
+                "expert_knowledge_id": row.expert_knowledge_id,
+                "source_doc": tc_map[row.test_case_id].source_doc if row.test_case_id in tc_map else None,
+                "procedure_group": tc_map[row.test_case_id].procedure_group if row.test_case_id in tc_map else None,
+            }
+            for row in rows
+        ],
+        "total": total,
+    }
 
 
 @router.put("/evaluation/results/cases/{result_id}/review")
-async def review_evaluation_case(result_id: str, payload: ManualReviewRequest, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+async def review_evaluation_case(
+    result_id: str,
+    payload: ManualReviewRequest,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     if current_user.role != "admin":
         raise HTTPException(status_code=403, detail="Chỉ admin mới được chấm thủ công")
     row = await db.scalar(select(EvaluationCaseResult).where(EvaluationCaseResult.id == result_id))
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy kết quả")
-    row.manual_status, row.manual_note, row.reviewed_by, row.reviewed_at = payload.status, payload.note, str(current_user.id), datetime.utcnow()
+
+    row.manual_status = payload.status
+    row.manual_note = payload.note
+    row.reviewed_by = str(current_user.id)
+    row.reviewed_at = datetime.utcnow()
+
+    final_question = (payload.corrected_question or "").strip() or row.question
+    final_answer = (payload.corrected_answer or "").strip() or row.expected_answer
+    if payload.corrected_question is not None and payload.corrected_question.strip():
+        row.corrected_question = payload.corrected_question.strip()
+    if payload.corrected_answer is not None and payload.corrected_answer.strip():
+        row.corrected_answer = payload.corrected_answer.strip()
+
+    tc = (
+        await db.scalar(select(TestCase).where(TestCase.id == row.test_case_id))
+        if row.test_case_id
+        else None
+    )
+    resolved_source_doc = (
+        payload.source_doc.strip()
+        if payload.source_doc is not None
+        else (tc.source_doc if tc else None)
+    )
+
+    if payload.update_test_case and tc is not None:
+        tc.question = final_question
+        tc.expected_answer = final_answer
+        if payload.source_doc is not None:
+            tc.source_doc = resolved_source_doc or None
+
+    taught_ai = False
+    synced_qdrant = False
+    if payload.teach_ai:
+        if len(final_question) < 5 or len(final_answer) < 5:
+            raise HTTPException(
+                status_code=400,
+                detail="Câu hỏi và nội dung cải thiện phải có ít nhất 5 ký tự để AI học",
+            )
+        ek = None
+        if row.expert_knowledge_id:
+            ek = await db.scalar(
+                select(ExpertKnowledge).where(ExpertKnowledge.id == row.expert_knowledge_id)
+            )
+        if ek is None and row.test_case_id:
+            ek = await db.scalar(
+                select(ExpertKnowledge).where(ExpertKnowledge.test_case_id == row.test_case_id)
+            )
+        if ek is None:
+            ek = ExpertKnowledge(
+                id=str(uuid.uuid4()),
+                test_case_id=row.test_case_id,
+                case_result_id=row.id,
+                question=final_question,
+                improved_answer=final_answer,
+                source_doc=resolved_source_doc,
+                procedure_group=tc.procedure_group if tc else None,
+                expert_note=payload.note.strip() or None,
+                is_active=True,
+                created_by=str(current_user.id),
+                updated_by=str(current_user.id),
+            )
+            db.add(ek)
+        else:
+            ek.case_result_id = row.id
+            ek.question = final_question
+            ek.improved_answer = final_answer
+            ek.source_doc = resolved_source_doc
+            ek.procedure_group = tc.procedure_group if tc else ek.procedure_group
+            ek.expert_note = payload.note.strip() or ek.expert_note
+            ek.is_active = True
+            ek.updated_by = str(current_user.id)
+            ek.updated_at = datetime.utcnow()
+
+        await db.flush()
+        synced_qdrant = await sync_expert_knowledge_record(
+            ek, getattr(req.app.state, "rag_pipeline", None)
+        )
+        row.expert_knowledge_id = ek.id
+        taught_ai = True
+
     await db.commit()
-    return {"id": row.id, "manual_status": row.manual_status, "manual_note": row.manual_note}
+    return {
+        "id": row.id,
+        "manual_status": row.manual_status,
+        "manual_note": row.manual_note,
+        "corrected_question": row.corrected_question,
+        "corrected_answer": row.corrected_answer,
+        "expert_knowledge_id": row.expert_knowledge_id,
+        "taught_ai": taught_ai,
+        "synced_qdrant": synced_qdrant,
+    }
+
+
+# ─── Expert-Learned Knowledge Management Endpoints ────────────────
+
+@router.get("/evaluation/expert-knowledge", response_model=list[ExpertKnowledgeResponse])
+async def list_expert_knowledge(
+    active_only: bool = False,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Danh sách toàn bộ tri thức Hỏi–Đáp đã được chuyên gia điều chỉnh cho AI học."""
+    stmt = select(ExpertKnowledge)
+    if active_only:
+        stmt = stmt.where(ExpertKnowledge.is_active == True)
+    stmt = stmt.order_by(ExpertKnowledge.updated_at.desc())
+    rows = (await db.execute(stmt)).scalars().all()
+    return [_serialize_expert_knowledge(r) for r in rows]
+
+
+@router.post("/evaluation/expert-knowledge", response_model=ExpertKnowledgeResponse, status_code=201)
+async def create_expert_knowledge(
+    payload: ExpertKnowledgeCreate,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Thêm trực tiếp một mục tri thức chuyên gia để AI học ngay lập tức."""
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Chỉ admin/chuyên gia mới được thêm tri thức AI")
+
+    existing = None
+    if payload.test_case_id:
+        existing = await db.scalar(
+            select(ExpertKnowledge).where(ExpertKnowledge.test_case_id == payload.test_case_id)
+        )
+
+    if existing is not None:
+        existing.question = payload.question.strip()
+        existing.improved_answer = payload.improved_answer.strip()
+        existing.source_doc = (payload.source_doc or "").strip() or None
+        existing.procedure_group = payload.procedure_group
+        existing.expert_note = (payload.expert_note or "").strip() or None
+        existing.is_active = payload.is_active
+        existing.updated_by = str(current_user.id)
+        existing.updated_at = datetime.utcnow()
+        rec = existing
+    else:
+        rec = ExpertKnowledge(
+            id=str(uuid.uuid4()),
+            test_case_id=payload.test_case_id,
+            case_result_id=payload.case_result_id,
+            question=payload.question.strip(),
+            improved_answer=payload.improved_answer.strip(),
+            source_doc=(payload.source_doc or "").strip() or None,
+            procedure_group=payload.procedure_group,
+            expert_note=(payload.expert_note or "").strip() or None,
+            is_active=payload.is_active,
+            created_by=str(current_user.id),
+            updated_by=str(current_user.id),
+        )
+        db.add(rec)
+
+    await db.flush()
+    await sync_expert_knowledge_record(rec, getattr(req.app.state, "rag_pipeline", None))
+    await db.commit()
+    await db.refresh(rec)
+    return _serialize_expert_knowledge(rec)
+
+
+@router.post("/evaluation/expert-knowledge/sync")
+async def resync_expert_knowledge(
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Đồng bộ lại toàn bộ tri thức chuyên gia đang bật từ PostgreSQL sang Qdrant."""
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Chỉ admin mới được đồng bộ tri thức AI")
+    synced = await sync_all_expert_knowledge(db, getattr(req.app.state, "rag_pipeline", None))
+    await clear_rag_cache()
+    return {"synced": synced, "message": f"Đã đồng bộ {synced} mục tri thức chuyên gia vào Qdrant."}
+
+
+@router.put("/evaluation/expert-knowledge/{knowledge_id}", response_model=ExpertKnowledgeResponse)
+async def update_expert_knowledge(
+    knowledge_id: str,
+    payload: ExpertKnowledgeUpdate,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Chỉnh sửa hoặc bật/tắt một mục tri thức AI đã học (đồng bộ Qdrant ngay)."""
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Chỉ admin/chuyên gia mới được cập nhật tri thức AI")
+
+    rec = await db.scalar(select(ExpertKnowledge).where(ExpertKnowledge.id == knowledge_id))
+    if not rec:
+        raise HTTPException(status_code=404, detail="Không tìm thấy mục tri thức chuyên gia")
+
+    updates = payload.model_dump(exclude_unset=True)
+    for field, value in updates.items():
+        if isinstance(value, str):
+            value = value.strip() or None if field in ("source_doc", "expert_note") else value.strip()
+        setattr(rec, field, value)
+    rec.updated_by = str(current_user.id)
+    rec.updated_at = datetime.utcnow()
+
+    await db.flush()
+    await sync_expert_knowledge_record(rec, getattr(req.app.state, "rag_pipeline", None))
+    await db.commit()
+    await db.refresh(rec)
+    return _serialize_expert_knowledge(rec)
+
+
+@router.delete("/evaluation/expert-knowledge/{knowledge_id}", status_code=204)
+async def delete_expert_knowledge(
+    knowledge_id: str,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Xóa một mục tri thức chuyên gia khỏi DB và Qdrant (AI sẽ ngừng học mục này)."""
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Chỉ admin/chuyên gia mới được xóa tri thức AI")
+
+    rec = await db.scalar(select(ExpertKnowledge).where(ExpertKnowledge.id == knowledge_id))
+    if not rec:
+        raise HTTPException(status_code=404, detail="Không tìm thấy mục tri thức chuyên gia")
+
+    await db.execute(
+        update(EvaluationCaseResult)
+        .where(EvaluationCaseResult.expert_knowledge_id == knowledge_id)
+        .values(expert_knowledge_id=None)
+    )
+    await db.delete(rec)
+    await db.commit()
+    await delete_expert_knowledge_from_qdrant(knowledge_id, getattr(req.app.state, "rag_pipeline", None))
 
 
 @router.get("/evaluation/results/{run_id}", response_model=EvaluationRunResponse)

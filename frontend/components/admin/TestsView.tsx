@@ -3,6 +3,7 @@ import {
   evaluationApi,
   type EvaluationCaseResult,
   type EvaluationRun,
+  type ExpertKnowledgeItem,
   type TestCase,
 } from "@/lib/api";
 import {
@@ -30,19 +31,24 @@ import {
   RefreshCw,
   CheckSquare,
   Square,
+  Brain,
+  Power,
+  Copy,
 } from "lucide-react";
 
 export default function TestsView() {
   // Navigation & Data States
-  const [activeTab, setActiveTab] = useState<"evaluate" | "bank">("evaluate");
+  const [activeTab, setActiveTab] = useState<"evaluate" | "bank" | "knowledge">("evaluate");
   const [items, setItems] = useState<TestCase[]>([]);
   const [runs, setRuns] = useState<EvaluationRun[]>([]);
   const [cases, setCases] = useState<EvaluationCaseResult[]>([]);
+  const [knowledgeList, setKnowledgeList] = useState<ExpertKnowledgeItem[]>([]);
   const [selectedRun, setSelectedRun] = useState<EvaluationRun | null>(null);
   const [selectedCase, setSelectedCase] = useState<EvaluationCaseResult | null>(null);
 
   // Filter & Search States
   const [query, setQuery] = useState("");
+  const [knowledgeQuery, setKnowledgeQuery] = useState("");
   const [levelFilter, setLevelFilter] = useState<number | "all">("all");
   const [procFilter, setProcFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<"all" | "pass" | "fail" | "pending">("all");
@@ -58,6 +64,11 @@ export default function TestsView() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [expertNote, setExpertNote] = useState("");
+  const [reviewCorrectedQuestion, setReviewCorrectedQuestion] = useState("");
+  const [reviewCorrectedAnswer, setReviewCorrectedAnswer] = useState("");
+  const [reviewSourceDoc, setReviewSourceDoc] = useState("");
+  const [reviewTeachAi, setReviewTeachAi] = useState(true);
+  const [reviewUpdateTestCase, setReviewUpdateTestCase] = useState(true);
 
   // Add Modal State
   const [showAdd, setShowAdd] = useState(false);
@@ -66,6 +77,7 @@ export default function TestsView() {
   const [newSource, setNewSource] = useState("");
   const [newProcedure, setNewProcedure] = useState("chuyen_nhuong");
   const [newLevel, setNewLevel] = useState<number>(1);
+  const [newTeachAi, setNewTeachAi] = useState<boolean>(false);
 
   // Edit Modal State (Expert edit)
   const [editingCase, setEditingCase] = useState<TestCase | null>(null);
@@ -74,6 +86,17 @@ export default function TestsView() {
   const [editSource, setEditSource] = useState("");
   const [editProcedure, setEditProcedure] = useState("chuyen_nhuong");
   const [editLevel, setEditLevel] = useState<number>(1);
+  const [editTeachAi, setEditTeachAi] = useState<boolean>(true);
+
+  // Expert Knowledge Modal State (Add / Edit standalone learned Q&A)
+  const [showKnowledgeModal, setShowKnowledgeModal] = useState(false);
+  const [editingKnowledge, setEditingKnowledge] = useState<ExpertKnowledgeItem | null>(null);
+  const [ekQuestion, setEkQuestion] = useState("");
+  const [ekAnswer, setEkAnswer] = useState("");
+  const [ekSource, setEkSource] = useState("");
+  const [ekProcedure, setEkProcedure] = useState("chuyen_nhuong");
+  const [ekNote, setEkNote] = useState("");
+  const [ekActive, setEkActive] = useState(true);
 
   const input = useRef<HTMLInputElement>(null);
 
@@ -93,12 +116,14 @@ export default function TestsView() {
   // Initial Load
   const load = async () => {
     try {
-      const [testCases, evaluationRuns] = await Promise.all([
+      const [testCases, evaluationRuns, expertItems] = await Promise.all([
         evaluationApi.getTestCases(),
         evaluationApi.getResults(),
+        evaluationApi.getExpertKnowledge().catch(() => [] as ExpertKnowledgeItem[]),
       ]);
       setItems(testCases);
       setRuns(evaluationRuns);
+      setKnowledgeList(expertItems);
 
       // Auto select the latest run if available
       if (evaluationRuns && evaluationRuns.length > 0 && !selectedRun) {
@@ -152,6 +177,22 @@ export default function TestsView() {
       return matchQuery && matchLevel && matchProc;
     });
   }, [items, query, levelFilter, procFilter]);
+
+  // Filtered Expert Knowledge for Tab 3
+  const filteredKnowledge = useMemo(() => {
+    const q = knowledgeQuery.trim().toLowerCase();
+    if (!q) return knowledgeList;
+    return knowledgeList.filter((item) =>
+      `${item.question} ${item.improved_answer} ${item.source_doc || ""} ${item.expert_note || ""}`
+        .toLowerCase()
+        .includes(q)
+    );
+  }, [knowledgeList, knowledgeQuery]);
+
+  const activeKnowledgeCount = useMemo(
+    () => knowledgeList.filter((k) => k.is_active).length,
+    [knowledgeList]
+  );
 
   // Filtered Cases for Evaluation Tab
   const filteredCases = useMemo(() => {
@@ -281,18 +322,48 @@ export default function TestsView() {
   const openReviewModal = (item: EvaluationCaseResult) => {
     setSelectedCase(item);
     setExpertNote(item.manual_note || "");
+    setReviewCorrectedQuestion(item.corrected_question || item.question || "");
+    setReviewCorrectedAnswer(item.corrected_answer || item.expected_answer || "");
+    setReviewSourceDoc(item.source_doc || "");
+    setReviewTeachAi(true);
+    setReviewUpdateTestCase(true);
   };
 
-  const reviewCase = async (status: "pass" | "fail") => {
+  const reviewCase = async (status: "pass" | "fail", forceTeachAi?: boolean) => {
     if (!selectedCase || !selectedRun) return;
+    const shouldTeach = forceTeachAi !== undefined ? forceTeachAi : reviewTeachAi;
+    if (shouldTeach && (reviewCorrectedQuestion.trim().length < 5 || reviewCorrectedAnswer.trim().length < 5)) {
+      setNotice("Vui lòng nhập đầy đủ Câu hỏi và Nội dung trả lời cải thiện (ít nhất 5 ký tự) để AI học.");
+      return;
+    }
     setBusy(true);
     try {
-      await evaluationApi.reviewResultCase(selectedCase.id, status, expertNote);
-      const result = await evaluationApi.getResultCases(selectedRun.id);
+      const res = await evaluationApi.reviewResultCase(selectedCase.id, {
+        status,
+        note: expertNote,
+        corrected_question: reviewCorrectedQuestion.trim() || undefined,
+        corrected_answer: reviewCorrectedAnswer.trim() || undefined,
+        source_doc: reviewSourceDoc.trim() || undefined,
+        teach_ai: shouldTeach,
+        update_test_case: reviewUpdateTestCase,
+      });
+      const [result, updatedBank, updatedKnowledge] = await Promise.all([
+        evaluationApi.getResultCases(selectedRun.id),
+        evaluationApi.getTestCases(),
+        evaluationApi.getExpertKnowledge().catch(() => knowledgeList),
+      ]);
       setCases(result.items);
+      setItems(updatedBank);
+      setKnowledgeList(updatedKnowledge);
       const updated = result.items.find((x) => x.id === selectedCase.id) || null;
       setSelectedCase(updated);
-      setNotice(`Đã cập nhật đánh giá của chuyên gia: ${status === "pass" ? "ĐẠT" : "KHÔNG ĐẠT"}`);
+      setNotice(
+        res.taught_ai
+          ? `✅ Đã lưu thẩm định (${status === "pass" ? "ĐẠT" : "KHÔNG ĐẠT"}) & ĐÃ CHO AI HỌC nội dung cải thiện! Từ giờ AI sẽ trả lời bám sát nội dung chuyên gia điều chỉnh.`
+          : `Đã cập nhật đánh giá của chuyên gia: ${status === "pass" ? "ĐẠT" : "KHÔNG ĐẠT"}`
+      );
+    } catch {
+      setNotice("Lưu thẩm định thất bại. Vui lòng kiểm tra lại quyền admin hoặc nội dung nhập.");
     } finally {
       setBusy(false);
     }
@@ -325,12 +396,18 @@ export default function TestsView() {
         source_doc: newSource,
         procedure_group: newProcedure,
         level: newLevel,
+        teach_ai: newTeachAi,
       });
       setNewQuestion("");
       setNewAnswer("");
       setNewSource("");
+      setNewTeachAi(false);
       setShowAdd(false);
-      setNotice("Đã thêm test case mới vào bộ kiểm thử.");
+      setNotice(
+        newTeachAi
+          ? "✅ Đã thêm câu hỏi mới và đồng bộ vào tri thức AI!"
+          : "Đã thêm test case mới vào bộ kiểm thử."
+      );
       await load();
     } finally {
       setBusy(false);
@@ -345,6 +422,7 @@ export default function TestsView() {
     setEditSource(tc.source_doc || "");
     setEditProcedure(tc.procedure_group || "chuyen_nhuong");
     setEditLevel(Number(tc.level) || 1);
+    setEditTeachAi(true);
   };
 
   const saveEditTestCase = async (event: React.FormEvent) => {
@@ -358,12 +436,147 @@ export default function TestsView() {
         source_doc: editSource,
         procedure_group: editProcedure,
         level: editLevel,
+        teach_ai: editTeachAi,
       });
-      setNotice(`Đã cập nhật câu hỏi TC-${editingCase.id.slice(0, 6)} thành công.`);
+      setNotice(
+        editTeachAi
+          ? `✅ Đã cập nhật câu hỏi & CHO AI HỌC nội dung mới! Sau này AI sẽ trả lời bám sát nội dung chuyên gia vừa điều chỉnh.`
+          : `Đã cập nhật câu hỏi TC-${editingCase.id.slice(0, 6)} thành công.`
+      );
       setEditingCase(null);
       await load();
     } catch {
       setNotice("Cập nhật câu hỏi thất bại. Vui lòng kiểm tra lại quyền admin.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const quickTeachTestCase = async (tc: TestCase, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    setBusy(true);
+    try {
+      await evaluationApi.updateTestCase(tc.id, {
+        question: tc.question,
+        expected_answer: tc.expected_answer,
+        source_doc: tc.source_doc,
+        procedure_group: tc.procedure_group,
+        intent: tc.intent,
+        field_type: tc.field_type,
+        level: tc.level,
+        teach_ai: !tc.is_taught_to_ai,
+      });
+      setNotice(
+        !tc.is_taught_to_ai
+          ? `🧠 Đã đồng bộ câu hỏi vào bộ nhớ tri thức AI! AI sẽ trả lời bám sát đáp án chuẩn này.`
+          : `Đã tạm tắt việc AI học câu hỏi này.`
+      );
+      await load();
+    } catch {
+      setNotice("Thao tác đồng bộ tri thức AI thất bại.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openKnowledgeModal = (item?: ExpertKnowledgeItem) => {
+    if (item) {
+      setEditingKnowledge(item);
+      setEkQuestion(item.question);
+      setEkAnswer(item.improved_answer);
+      setEkSource(item.source_doc || "");
+      setEkProcedure(item.procedure_group || "chuyen_nhuong");
+      setEkNote(item.expert_note || "");
+      setEkActive(item.is_active);
+    } else {
+      setEditingKnowledge(null);
+      setEkQuestion("");
+      setEkAnswer("");
+      setEkSource("");
+      setEkProcedure("chuyen_nhuong");
+      setEkNote("");
+      setEkActive(true);
+    }
+    setShowKnowledgeModal(true);
+  };
+
+  const saveExpertKnowledge = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      if (editingKnowledge) {
+        await evaluationApi.updateExpertKnowledge(editingKnowledge.id, {
+          question: ekQuestion,
+          improved_answer: ekAnswer,
+          source_doc: ekSource,
+          procedure_group: ekProcedure,
+          expert_note: ekNote,
+          is_active: ekActive,
+        });
+        setNotice("✅ Đã cập nhật tri thức chuyên gia và đồng bộ ngay vào bộ nhớ AI!");
+      } else {
+        await evaluationApi.createExpertKnowledge({
+          question: ekQuestion,
+          improved_answer: ekAnswer,
+          source_doc: ekSource,
+          procedure_group: ekProcedure,
+          expert_note: ekNote,
+          is_active: ekActive,
+        });
+        setNotice("✅ Đã thêm tri thức chuyên gia mới để AI học và áp dụng ngay!");
+      }
+      setShowKnowledgeModal(false);
+      await load();
+    } catch {
+      setNotice("Lưu tri thức chuyên gia thất bại. Vui lòng kiểm tra lại dữ liệu.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleExpertKnowledgeActive = async (item: ExpertKnowledgeItem) => {
+    setBusy(true);
+    try {
+      await evaluationApi.updateExpertKnowledge(item.id, {
+        is_active: !item.is_active,
+      });
+      setNotice(
+        !item.is_active
+          ? "✅ Đã bật áp dụng mục tri thức chuyên gia này cho AI."
+          : "Đã tạm tắt mục tri thức chuyên gia này khỏi bộ nhớ AI."
+      );
+      await load();
+    } catch {
+      setNotice("Không thể thay đổi trạng thái mục tri thức.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const deleteExpertKnowledgeItem = async (item: ExpertKnowledgeItem) => {
+    if (!window.confirm("Bạn có chắc muốn xóa mục tri thức này? AI sẽ không còn sử dụng nội dung này nữa.")) {
+      return;
+    }
+    setBusy(true);
+    try {
+      await evaluationApi.deleteExpertKnowledge(item.id);
+      setNotice("Đã xóa mục tri thức khỏi bộ nhớ AI.");
+      await load();
+    } catch {
+      setNotice("Xóa mục tri thức thất bại.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resyncExpertKnowledge = async () => {
+    setBusy(true);
+    try {
+      const res = await evaluationApi.syncExpertKnowledge();
+      setNotice(`✅ ${res.message}`);
+      await load();
+    } catch {
+      setNotice("Đồng bộ tri thức chuyên gia sang Qdrant thất bại.");
     } finally {
       setBusy(false);
     }
@@ -644,6 +857,38 @@ export default function TestsView() {
             }}
           >
             {items.length} câu
+          </span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab("knowledge")}
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 8,
+            padding: "12px 18px",
+            fontSize: 14,
+            fontWeight: 700,
+            border: "none",
+            borderBottom: activeTab === "knowledge" ? "3px solid #166b45" : "3px solid transparent",
+            color: activeTab === "knowledge" ? "#166b45" : "#5e6d64",
+            background: "none",
+            cursor: "pointer",
+          }}
+        >
+          <Brain size={18} />
+          🧠 Tri thức AI đã học
+          <span
+            style={{
+              fontSize: 11,
+              padding: "2px 7px",
+              borderRadius: 10,
+              background: activeTab === "knowledge" ? "#166b45" : "#e8f5ed",
+              color: activeTab === "knowledge" ? "#fff" : "#166b45",
+              border: activeTab === "knowledge" ? "none" : "1px solid #b7e8ce",
+            }}
+          >
+            {activeKnowledgeCount} đang học
           </span>
         </button>
       </div>
@@ -1581,8 +1826,27 @@ export default function TestsView() {
                         <strong>AI:</strong> {item.actual_answer || "Không có câu trả lời"}
                       </p>
                       {item.manual_note && (
-                        <span style={{ fontSize: 11, color: "#166b45", fontStyle: "italic" }}>
+                        <span style={{ fontSize: 11, color: "#166b45", fontStyle: "italic", display: "block", marginTop: 2 }}>
                           💬 Ghi chú chuyên gia: {item.manual_note}
+                        </span>
+                      )}
+                      {item.expert_knowledge_id && (
+                        <span
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 4,
+                            marginTop: 5,
+                            padding: "2px 8px",
+                            borderRadius: 10,
+                            fontSize: 11,
+                            fontWeight: 700,
+                            background: "#f5f3ff",
+                            color: "#6d28d9",
+                            border: "1px solid #ddd6fe",
+                          }}
+                        >
+                          <Brain size={12} /> AI đã học nội dung chuyên gia cải thiện
                         </span>
                       )}
                     </div>
@@ -1632,7 +1896,7 @@ export default function TestsView() {
                         justifyContent: "center",
                       }}
                     >
-                      <Scale size={14} /> Thẩm định
+                      <Scale size={14} /> Thẩm định & Dạy AI
                     </button>
                   </div>
                 ))}
@@ -2012,9 +2276,29 @@ export default function TestsView() {
 
                   {/* Question & Expected Answer */}
                   <div>
-                    <strong style={{ fontSize: 14, color: "#0f172a", display: "block" }}>
-                      {tc.question}
-                    </strong>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <strong style={{ fontSize: 14, color: "#0f172a" }}>
+                        {tc.question}
+                      </strong>
+                      {tc.is_taught_to_ai && (
+                        <span
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 4,
+                            padding: "2px 8px",
+                            borderRadius: 10,
+                            fontSize: 11,
+                            fontWeight: 700,
+                            background: "#f5f3ff",
+                            color: "#6d28d9",
+                            border: "1px solid #ddd6fe",
+                          }}
+                        >
+                          <Brain size={11} /> AI đã học
+                        </span>
+                      )}
+                    </div>
                     <p style={{ margin: "6px 0 4px", fontSize: 12.5, color: "#334155", lineHeight: 1.5 }}>
                       <strong>Đáp án chuẩn:</strong> {tc.expected_answer}
                     </p>
@@ -2041,7 +2325,33 @@ export default function TestsView() {
                       {getProcedureLabel(tc.procedure_group)}
                     </span>
 
-                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", justifyContent: "flex-end" }}>
+                      <button
+                        type="button"
+                        onClick={(e) => quickTeachTestCase(tc, e)}
+                        disabled={busy}
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                          padding: "4px 8px",
+                          borderRadius: 6,
+                          border: tc.is_taught_to_ai ? "1px solid #ddd6fe" : "1px solid #c4b5fd",
+                          background: tc.is_taught_to_ai ? "#f5f3ff" : "#fff",
+                          color: "#6d28d9",
+                          fontSize: 11.5,
+                          fontWeight: 700,
+                          cursor: "pointer",
+                        }}
+                        title={
+                          tc.is_taught_to_ai
+                            ? "AI đang học câu trả lời chuẩn này (bấm để tắt)"
+                            : "Đồng bộ ngay câu hỏi & đáp án chuẩn này vào bộ nhớ tri thức để AI học"
+                        }
+                      >
+                        <Brain size={12} /> {tc.is_taught_to_ai ? "Đang học" : "Cho AI học"}
+                      </button>
+
                       <button
                         type="button"
                         onClick={(e) => openEditModal(tc, e)}
@@ -2112,6 +2422,270 @@ export default function TestsView() {
               );
             })}
           </div>
+        </section>
+      )}
+
+      {/* ========================================================================= */}
+      {/* TAB 3: TRI THỨC AI ĐÃ HỌC TỪ CHUYÊN GIA (HUMAN-IN-THE-LOOP MEMORY)        */}
+      {/* ========================================================================= */}
+      {activeTab === "knowledge" && (
+        <section
+          className="panel"
+          style={{
+            borderRadius: 12,
+            border: "1px solid #dfe5e1",
+            background: "#fff",
+            padding: 20,
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              alignItems: "flex-start",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 12,
+              marginBottom: 16,
+            }}
+          >
+            <div>
+              <h2 style={{ margin: 0, fontSize: 16, fontWeight: 700, display: "flex", alignItems: "center", gap: 8 }}>
+                <Brain size={18} color="#6d28d9" /> Bộ nhớ Tri thức AI đã học từ Chuyên gia
+              </h2>
+              <p style={{ margin: "4px 0 0", fontSize: 13, color: "#64748b", maxWidth: 740 }}>
+                Mọi câu hỏi và đáp án mà chuyên gia cải thiện ở đây đều được lập chỉ mục ngữ nghĩa vào bộ nhớ ưu tiên (Qdrant). Khi người dân đặt câu hỏi tương tự hoặc liên quan, AI sẽ ưu tiên trả lời theo đúng nội dung chuyên gia đã điều chỉnh.
+              </p>
+            </div>
+
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={busy}
+                onClick={resyncExpertKnowledge}
+                style={{ fontSize: 12.5, padding: "7px 12px" }}
+                title="Đồng bộ lại toàn bộ mục đang bật vào vector database Qdrant"
+              >
+                <RefreshCw size={14} className={busy ? "spinner" : ""} /> Đồng bộ Qdrant
+              </button>
+              <button
+                type="button"
+                className="primary-button"
+                disabled={busy}
+                onClick={() => openKnowledgeModal()}
+                style={{ fontSize: 12.5, padding: "7px 14px" }}
+              >
+                <Plus size={15} /> Thêm tri thức dạy AI
+              </button>
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 12,
+              marginBottom: 16,
+            }}
+          >
+            <div className="sidebar-search" style={{ minWidth: 300 }}>
+              <Search size={16} />
+              <input
+                value={knowledgeQuery}
+                onChange={(e) => setKnowledgeQuery(e.target.value)}
+                placeholder="Tìm câu hỏi, nội dung đã điều chỉnh, căn cứ pháp lý..."
+              />
+            </div>
+
+            <span style={{ fontSize: 12.5, color: "#475569" }}>
+              Đang áp dụng: <strong style={{ color: "#166b45" }}>{activeKnowledgeCount}</strong> / {knowledgeList.length} mục
+            </span>
+          </div>
+
+          {filteredKnowledge.length === 0 ? (
+            <div
+              style={{
+                padding: "40px 20px",
+                textAlign: "center",
+                background: "#f8fafc",
+                borderRadius: 10,
+                border: "1px dashed #cbd5e1",
+              }}
+            >
+              <Brain size={36} color="#94a3b8" style={{ margin: "0 auto 10px" }} />
+              <h3 style={{ margin: "0 0 6px", fontSize: 15, color: "#1e293b" }}>
+                Chưa có nội dung tri thức chuyên gia nào
+              </h3>
+              <p style={{ margin: "0 0 14px", fontSize: 13, color: "#64748b" }}>
+                Chuyên gia có thể vào <strong>Thẩm định &amp; Dạy AI</strong> ở Tab 1, hoặc bấm <strong>Cho AI học / Sửa</strong> ở Tab 2, hoặc thêm mới trực tiếp tại đây.
+              </p>
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => openKnowledgeModal()}
+                style={{ margin: "0 auto", display: "inline-flex", alignItems: "center", gap: 6 }}
+              >
+                <Plus size={15} /> Thêm tri thức đầu tiên
+              </button>
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {filteredKnowledge.map((ek) => (
+                <div
+                  key={ek.id}
+                  style={{
+                    padding: 16,
+                    borderRadius: 10,
+                    border: ek.is_active ? "1px solid #ddd6fe" : "1px solid #e2e8f0",
+                    background: ek.is_active ? "#fcfaff" : "#f8fafc",
+                    opacity: ek.is_active ? 1 : 0.72,
+                    display: "flex",
+                    justifyContent: "space-between",
+                    gap: 16,
+                    alignItems: "flex-start",
+                  }}
+                >
+                  <div style={{ flex: 1 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                          padding: "2px 8px",
+                          borderRadius: 10,
+                          fontSize: 11,
+                          fontWeight: 700,
+                          background: ek.is_active ? "#e8f5ed" : "#f1f5f9",
+                          color: ek.is_active ? "#166b45" : "#64748b",
+                          border: ek.is_active ? "1px solid #b7e8ce" : "1px solid #cbd5e1",
+                        }}
+                      >
+                        <Power size={11} /> {ek.is_active ? "AI đang áp dụng" : "Đang tạm tắt"}
+                      </span>
+                      {ek.procedure_group && (
+                        <span
+                          style={{
+                            padding: "2px 8px",
+                            borderRadius: 10,
+                            fontSize: 11,
+                            fontWeight: 600,
+                            background: "#f1f5f9",
+                            color: "#475569",
+                          }}
+                        >
+                          {getProcedureLabel(ek.procedure_group)}
+                        </span>
+                      )}
+                      <span style={{ fontSize: 11, color: "#94a3b8" }}>
+                        Cập nhật: {new Date(ek.updated_at).toLocaleString("vi-VN")}
+                      </span>
+                    </div>
+
+                    <strong style={{ fontSize: 14, color: "#0f172a", display: "block", marginBottom: 6 }}>
+                      {ek.question}
+                    </strong>
+
+                    <div
+                      style={{
+                        fontSize: 13,
+                        color: "#1e293b",
+                        lineHeight: 1.55,
+                        background: "#fff",
+                        border: "1px solid #e2e8f0",
+                        borderRadius: 8,
+                        padding: "10px 12px",
+                        whiteSpace: "pre-wrap",
+                      }}
+                    >
+                      {ek.improved_answer}
+                    </div>
+
+                    <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginTop: 8, fontSize: 11.5, color: "#64748b" }}>
+                      {ek.source_doc && (
+                        <span>
+                          📜 <strong>Căn cứ:</strong> {ek.source_doc}
+                        </span>
+                      )}
+                      {ek.expert_note && (
+                        <span style={{ color: "#166b45" }}>
+                          💬 <strong>Lưu ý chuyên gia:</strong> {ek.expert_note}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => toggleExpertKnowledgeActive(ek)}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 5,
+                        padding: "5px 10px",
+                        borderRadius: 6,
+                        border: ek.is_active ? "1px solid #fde68a" : "1px solid #b7e8ce",
+                        background: ek.is_active ? "#fffbeb" : "#e8f5ed",
+                        color: ek.is_active ? "#b45309" : "#166b45",
+                        fontSize: 11.5,
+                        fontWeight: 700,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <Power size={12} /> {ek.is_active ? "Tạm tắt" : "Bật lại"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => openKnowledgeModal(ek)}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 5,
+                        padding: "5px 10px",
+                        borderRadius: 6,
+                        border: "1px solid #cbd5e1",
+                        background: "#fff",
+                        color: "#334155",
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <Edit3 size={12} /> Sửa
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => deleteExpertKnowledgeItem(ek)}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 5,
+                        padding: "5px 10px",
+                        borderRadius: 6,
+                        border: "1px solid #fecaca",
+                        background: "#fff",
+                        color: "#dc2626",
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <Trash2 size={12} /> Xóa
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
@@ -2322,22 +2896,204 @@ export default function TestsView() {
                 />
               </div>
 
-              {/* Expert Review Input Note */}
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <label style={{ fontSize: 13, fontWeight: 700, color: "#1e293b" }}>
-                  ✍️ Nhận xét / Ghi chú của Chuyên gia:
-                </label>
-                <input
-                  value={expertNote}
-                  onChange={(e) => setExpertNote(e.target.value)}
-                  placeholder="Ví dụ: AI trả lời đủ ý nhưng thiếu viện dẫn Điều 133 Luật Đất đai 2024..."
+              {/* Expert Improvement & AI Learning Section */}
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 10,
+                  background: "#faf5ff",
+                  border: "1px solid #ddd6fe",
+                  borderRadius: 10,
+                  padding: 14,
+                }}
+              >
+                <div
                   style={{
-                    padding: "9px 12px",
-                    borderRadius: 6,
-                    border: "1px solid #cbd5e1",
-                    fontSize: 13,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: 8,
                   }}
-                />
+                >
+                  <div>
+                    <span
+                      style={{
+                        fontSize: 13.5,
+                        fontWeight: 800,
+                        color: "#6d28d9",
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                      }}
+                    >
+                      <Brain size={16} /> Chuyên gia cải thiện câu hỏi &amp; câu trả lời để AI học
+                    </span>
+                    <small style={{ fontSize: 11.5, color: "#64748b" }}>
+                      Chỉnh sửa lại nội dung chuẩn bên dưới. Sau khi lưu, AI sẽ học và ưu tiên trả lời theo nội dung này ở các lần hỏi sau.
+                    </small>
+                  </div>
+
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      onClick={() => setReviewCorrectedAnswer(selectedCase.expected_answer || "")}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 4,
+                        padding: "4px 9px",
+                        borderRadius: 6,
+                        border: "1px solid #bbf7d0",
+                        background: "#f0fdf4",
+                        color: "#166b45",
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <Copy size={12} /> Chép từ Đáp án chuẩn
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setReviewCorrectedAnswer(selectedCase.actual_answer || "")}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 4,
+                        padding: "4px 9px",
+                        borderRadius: 6,
+                        border: "1px solid #bfdbfe",
+                        background: "#eff6ff",
+                        color: "#1d4ed8",
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <Copy size={12} /> Chép từ AI để sửa
+                    </button>
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <label style={{ fontSize: 12, fontWeight: 700, color: "#334155" }}>
+                    Câu hỏi chuẩn hóa:
+                  </label>
+                  <input
+                    value={reviewCorrectedQuestion}
+                    onChange={(e) => setReviewCorrectedQuestion(e.target.value)}
+                    placeholder="Nhập câu hỏi đã được chuyên gia chuẩn hóa..."
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: 6,
+                      border: "1px solid #cbd5e1",
+                      background: "#fff",
+                      fontSize: 13,
+                    }}
+                  />
+                </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <label style={{ fontSize: 12, fontWeight: 700, color: "#334155" }}>
+                    Câu trả lời cải thiện (AI sẽ học và trả lời theo nội dung này):
+                  </label>
+                  <textarea
+                    rows={5}
+                    value={reviewCorrectedAnswer}
+                    onChange={(e) => setReviewCorrectedAnswer(e.target.value)}
+                    placeholder="Nhập nội dung trả lời chính xác, đầy đủ mà chuyên gia muốn AI học..."
+                    style={{
+                      padding: "9px 10px",
+                      borderRadius: 6,
+                      border: "1px solid #c4b5fd",
+                      background: "#fff",
+                      fontSize: 13,
+                      lineHeight: 1.5,
+                      resize: "vertical",
+                    }}
+                  />
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <label style={{ fontSize: 12, fontWeight: 700, color: "#334155" }}>
+                      Căn cứ pháp lý / Điều, Khoản:
+                    </label>
+                    <input
+                      value={reviewSourceDoc}
+                      onChange={(e) => setReviewSourceDoc(e.target.value)}
+                      placeholder="VD: Luật Đất đai 2024 Điều 133, NĐ 101/2024/NĐ-CP"
+                      style={{
+                        padding: "8px 10px",
+                        borderRadius: 6,
+                        border: "1px solid #cbd5e1",
+                        background: "#fff",
+                        fontSize: 12.5,
+                      }}
+                    />
+                  </div>
+
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <label style={{ fontSize: 12, fontWeight: 700, color: "#334155" }}>
+                      ✍️ Nhận xét / Lưu ý cho AI khi trả lời:
+                    </label>
+                    <input
+                      value={expertNote}
+                      onChange={(e) => setExpertNote(e.target.value)}
+                      placeholder="VD: Luôn nhắc rõ thời hạn 30 ngày kể từ ngày ký hợp đồng..."
+                      style={{
+                        padding: "8px 10px",
+                        borderRadius: 6,
+                        border: "1px solid #cbd5e1",
+                        background: "#fff",
+                        fontSize: 12.5,
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 2 }}>
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: 12.5,
+                      fontWeight: 700,
+                      color: "#5b21b6",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={reviewTeachAi}
+                      onChange={(e) => setReviewTeachAi(e.target.checked)}
+                      style={{ width: 16, height: 16, accentColor: "#6d28d9" }}
+                    />
+                    Đồng bộ ngay vào bộ nhớ tri thức AI (AI sẽ trả lời các câu hỏi tương tự/liên quan theo nội dung này)
+                  </label>
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: 12,
+                      fontWeight: 600,
+                      color: "#475569",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={reviewUpdateTestCase}
+                      onChange={(e) => setReviewUpdateTestCase(e.target.checked)}
+                      style={{ width: 15, height: 15, accentColor: "#166b45" }}
+                    />
+                    Cập nhật luôn Câu hỏi &amp; Đáp án chuẩn vào Ngân hàng Test Cases
+                  </label>
+                </div>
               </div>
 
               {/* Modal Actions */}
@@ -2346,6 +3102,8 @@ export default function TestsView() {
                   display: "flex",
                   justifyContent: "space-between",
                   alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 10,
                   borderTop: "1px solid #e2e8f0",
                   paddingTop: 16,
                   marginTop: 6,
@@ -2355,7 +3113,7 @@ export default function TestsView() {
                   Đóng
                 </button>
 
-                <div style={{ display: "flex", gap: 10 }}>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                   <button
                     disabled={busy}
                     onClick={() => reviewCase("fail")}
@@ -2363,35 +3121,62 @@ export default function TestsView() {
                       display: "flex",
                       alignItems: "center",
                       gap: 6,
-                      padding: "8px 16px",
+                      padding: "8px 14px",
                       borderRadius: 6,
                       background: "#fef2f2",
                       color: "#dc2626",
                       border: "1px solid #fecaca",
                       fontWeight: 700,
+                      fontSize: 12.5,
                       cursor: "pointer",
                     }}
                   >
-                    <X size={16} /> Đánh giá: KHÔNG ĐẠT
+                    <X size={15} /> KHÔNG ĐẠT{reviewTeachAi ? " & Dạy AI sửa" : ""}
                   </button>
 
                   <button
                     disabled={busy}
-                    onClick={() => reviewCase("pass")}
+                    onClick={() => reviewCase("pass", false)}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                      padding: "8px 14px",
+                      borderRadius: 6,
+                      background: "#e8f5ed",
+                      color: "#166b45",
+                      border: "1px solid #b7e8ce",
+                      fontWeight: 700,
+                      fontSize: 12.5,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <Check size={15} /> XÁC NHẬN ĐẠT
+                  </button>
+
+                  <button
+                    disabled={busy}
+                    onClick={() =>
+                      reviewCase(
+                        selectedCase.manual_status === "fail" ? "fail" : "pass",
+                        true
+                      )
+                    }
                     style={{
                       display: "flex",
                       alignItems: "center",
                       gap: 6,
                       padding: "8px 16px",
                       borderRadius: 6,
-                      background: "#166b45",
+                      background: "#6d28d9",
                       color: "#fff",
                       border: "none",
                       fontWeight: 700,
+                      fontSize: 12.5,
                       cursor: "pointer",
                     }}
                   >
-                    <Check size={16} /> Đánh giá: XÁC NHẬN ĐẠT
+                    <Brain size={15} /> Lưu cải thiện &amp; Cho AI học
                   </button>
                 </div>
               </div>
@@ -2482,6 +3267,31 @@ export default function TestsView() {
                   </select>
                 </label>
               </div>
+
+              <label
+                style={{
+                  display: "flex",
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 8,
+                  padding: "10px 12px",
+                  borderRadius: 8,
+                  background: "#faf5ff",
+                  border: "1px solid #ddd6fe",
+                  color: "#5b21b6",
+                  fontSize: 12.5,
+                  fontWeight: 700,
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={newTeachAi}
+                  onChange={(e) => setNewTeachAi(e.target.checked)}
+                  style={{ width: 16, height: 16, accentColor: "#6d28d9" }}
+                />
+                🧠 Cho AI học ngay câu hỏi &amp; đáp án chuẩn này sau khi lưu
+              </label>
 
               <div
                 style={{
@@ -2591,6 +3401,31 @@ export default function TestsView() {
                 </label>
               </div>
 
+              <label
+                style={{
+                  display: "flex",
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 8,
+                  padding: "10px 12px",
+                  borderRadius: 8,
+                  background: "#faf5ff",
+                  border: "1px solid #ddd6fe",
+                  color: "#5b21b6",
+                  fontSize: 12.5,
+                  fontWeight: 700,
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={editTeachAi}
+                  onChange={(e) => setEditTeachAi(e.target.checked)}
+                  style={{ width: 16, height: 16, accentColor: "#6d28d9" }}
+                />
+                🧠 Đồng bộ vào tri thức AI (sau khi lưu, AI sẽ học và trả lời các câu hỏi tương tự theo nội dung chuyên gia vừa điều chỉnh)
+              </label>
+
               <div
                 style={{
                   display: "flex",
@@ -2607,7 +3442,145 @@ export default function TestsView() {
                   Hủy
                 </button>
                 <button className="primary-button" disabled={busy}>
-                  Lưu thay đổi
+                  {editTeachAi ? "Lưu & Cho AI học" : "Lưu thay đổi"}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL: ADD / EDIT EXPERT KNOWLEDGE (TRI THỨC AI ĐÃ HỌC)                   */}
+      {/* ========================================================================= */}
+      {showKnowledgeModal && (
+        <div className="modal-backdrop">
+          <form
+            className="modal-content"
+            style={{ maxWidth: 660, borderRadius: 12 }}
+            onSubmit={saveExpertKnowledge}
+          >
+            <div className="modal-header" style={{ background: "#faf5ff" }}>
+              <h2 style={{ fontSize: 17, fontWeight: 700, color: "#6d28d9", display: "flex", alignItems: "center", gap: 8 }}>
+                <Brain size={18} />
+                {editingKnowledge
+                  ? "Chỉnh sửa tri thức AI đã học"
+                  : "Thêm tri thức chuyên gia mới để dạy AI"}
+              </h2>
+              <button
+                type="button"
+                className="icon-button"
+                onClick={() => setShowKnowledgeModal(false)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <label>
+                Câu hỏi của công dân (đã chuẩn hóa) *
+                <input
+                  required
+                  minLength={5}
+                  value={ekQuestion}
+                  onChange={(e) => setEkQuestion(e.target.value)}
+                  placeholder="Ví dụ: Sang tên sổ đỏ cho con ruột có phải đóng thuế TNCN không?"
+                />
+              </label>
+              <label>
+                Câu trả lời chuẩn do chuyên gia điều chỉnh (AI sẽ trả lời theo nội dung này) *
+                <textarea
+                  required
+                  minLength={5}
+                  rows={5}
+                  value={ekAnswer}
+                  onChange={(e) => setEkAnswer(e.target.value)}
+                  placeholder="Nhập câu trả lời chuẩn xác, rõ ràng, đầy đủ ý mà AI cần tuân theo..."
+                />
+              </label>
+              <label>
+                Căn cứ pháp lý / Nguồn luật
+                <input
+                  value={ekSource}
+                  onChange={(e) => setEkSource(e.target.value)}
+                  placeholder="Ví dụ: Luật Đất đai 2024 Điều 133; Nghị định 101/2024/NĐ-CP"
+                />
+              </label>
+
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "1fr 1fr",
+                  gap: 12,
+                }}
+              >
+                <label>
+                  Nhóm thủ tục
+                  <select
+                    value={ekProcedure}
+                    onChange={(e) => setEkProcedure(e.target.value)}
+                  >
+                    <option value="all">Chung / Tất cả</option>
+                    <option value="chuyen_nhuong">Chuyển nhượng</option>
+                    <option value="tang_cho">Tặng cho</option>
+                    <option value="bien_dong">ĐK Biến động</option>
+                    <option value="cap_doi">Cấp đổi / Cấp lại</option>
+                    <option value="tach_hop_thua">Tách / Hợp thửa</option>
+                    <option value="cau_hoi_kho">Câu hỏi khó / Bẫy</option>
+                  </select>
+                </label>
+
+                <label>
+                  Lưu ý chuyên gia cho AI
+                  <input
+                    value={ekNote}
+                    onChange={(e) => setEkNote(e.target.value)}
+                    placeholder="VD: Nhấn mạnh miễn thuế giữa cha mẹ và con đẻ"
+                  />
+                </label>
+              </div>
+
+              <label
+                style={{
+                  display: "flex",
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 8,
+                  padding: "8px 12px",
+                  borderRadius: 8,
+                  background: "#f0fdf4",
+                  border: "1px solid #bbf7d0",
+                  color: "#166b45",
+                  fontSize: 12.5,
+                  fontWeight: 700,
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={ekActive}
+                  onChange={(e) => setEkActive(e.target.checked)}
+                  style={{ width: 16, height: 16, accentColor: "#166b45" }}
+                />
+                Kích hoạt áp dụng ngay trong bộ nhớ AI
+              </label>
+
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "flex-end",
+                  gap: 10,
+                  marginTop: 18,
+                }}
+              >
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => setShowKnowledgeModal(false)}
+                >
+                  Hủy
+                </button>
+                <button className="primary-button" disabled={busy}>
+                  {editingKnowledge ? "Cập nhật & Đồng bộ AI" : "Lưu & Cho AI học ngay"}
                 </button>
               </div>
             </div>

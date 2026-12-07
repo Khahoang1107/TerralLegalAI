@@ -2,9 +2,11 @@
 TerraLegalAI — Qdrant Vector Store
 Wrapper cho Qdrant client: tạo collection, upsert chunks, search.
 """
+from __future__ import annotations
+
 import logging
 import uuid
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
@@ -13,16 +15,19 @@ from qdrant_client.models import (
     Filter,
     MatchValue,
     MatchAny,
+    PointIdsList,
     PointStruct,
     VectorParams,
 )
 
-from backend.app.document_processing.chunker import DocumentChunk
+if TYPE_CHECKING:
+    from backend.app.document_processing.chunker import DocumentChunk
 
 logger = logging.getLogger(__name__)
 
 # Tên collection trong Qdrant
 COLLECTION_NAME = "land_law_chunks"
+EXPERT_COLLECTION_NAME = "expert_knowledge"
 
 
 class VectorStore:
@@ -48,8 +53,10 @@ class VectorStore:
         port: int = 6333,
         collection_name: str = COLLECTION_NAME,
         embedding_dim: int = 1024,
+        expert_collection_name: str = EXPERT_COLLECTION_NAME,
     ):
         self.collection_name = collection_name
+        self.expert_collection_name = expert_collection_name
         self.embedding_dim = embedding_dim
         self.client = QdrantClient(host=host, port=port)
         logger.info(f"Connected to Qdrant at {host}:{port}")
@@ -342,3 +349,202 @@ class VectorStore:
             ),
         )
         return len(chunk_ids)
+
+    # ─── Expert-Verified Knowledge Collection (Human-in-the-Loop) ─────
+
+    @staticmethod
+    def expert_point_id(record_id: str) -> str:
+        """Deterministic Qdrant point ID for an ExpertKnowledge record."""
+        return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"terralegal-expert:{record_id}"))
+
+    @staticmethod
+    def build_expert_passage(
+        question: str,
+        improved_answer: str,
+        source_doc: str = "",
+        expert_note: str = "",
+    ) -> str:
+        """Build a clean, searchable passage from an expert-improved Q&A pair."""
+        lines = [
+            f"Câu hỏi: {question.strip()}",
+            f"Câu trả lời chuẩn (Chuyên gia pháp lý hiệu chỉnh): {improved_answer.strip()}",
+        ]
+        if source_doc and source_doc.strip():
+            lines.append(f"Căn cứ pháp lý: {source_doc.strip()}")
+        if expert_note and expert_note.strip():
+            lines.append(f"Lưu ý chuyên gia: {expert_note.strip()}")
+        return "\n".join(lines)
+
+    def ensure_expert_collection(self, vector_size: int) -> None:
+        """Tạo collection lưu tri thức chuyên gia nếu chưa tồn tại."""
+        try:
+            existing = [c.name for c in self.client.get_collections().collections]
+            if self.expert_collection_name in existing:
+                return
+            self.client.create_collection(
+                collection_name=self.expert_collection_name,
+                vectors_config=VectorParams(
+                    size=vector_size,
+                    distance=Distance.COSINE,
+                ),
+            )
+            logger.info(
+                f"✅ Đã tạo expert collection '{self.expert_collection_name}' (dim={vector_size})"
+            )
+        except Exception as e:
+            if "already exists" in str(e).lower() or "409" in str(e):
+                return
+            logger.error(f"Lỗi khi tạo expert collection Qdrant: {e}")
+            raise
+
+    def upsert_expert_knowledge(
+        self,
+        record_id: str,
+        question: str,
+        improved_answer: str,
+        vector: list[float],
+        source_doc: str = "",
+        procedure_group: str = "",
+        expert_note: str = "",
+    ) -> str:
+        """Lưu hoặc cập nhật một mục tri thức do chuyên gia hiệu chỉnh vào Qdrant."""
+        if not vector:
+            raise ValueError("Embedding vector không được rỗng khi lưu tri thức chuyên gia")
+
+        self.ensure_expert_collection(vector_size=len(vector))
+        point_id = self.expert_point_id(record_id)
+        passage_text = self.build_expert_passage(
+            question=question,
+            improved_answer=improved_answer,
+            source_doc=source_doc,
+            expert_note=expert_note,
+        )
+        source_label = (
+            f"Chuyên gia pháp lý thẩm định ({source_doc.strip()})"
+            if source_doc and source_doc.strip()
+            else "Chuyên gia pháp lý thẩm định"
+        )
+        point = PointStruct(
+            id=point_id,
+            vector=vector,
+            payload={
+                "expert_id": record_id,
+                "chunk_id": f"expert:{record_id}",
+                "question": question.strip(),
+                "improved_answer": improved_answer.strip(),
+                "source_doc": (source_doc or "").strip(),
+                "expert_note": (expert_note or "").strip(),
+                "text": passage_text,
+                "source_name": source_label,
+                "source_file": "expert_knowledge",
+                "group_type": "expert_verified",
+                "procedure_type": procedure_group or "all",
+                "article": "Chuyên gia hiệu chỉnh",
+                "clause": "",
+                "field_type": "expert_verified",
+                "validity_status": "Còn hiệu lực",
+            },
+        )
+        self.client.upsert(
+            collection_name=self.expert_collection_name,
+            points=[point],
+        )
+        logger.info(f"✅ Upserted expert knowledge {record_id} (point={point_id})")
+        return point_id
+
+    def delete_expert_knowledge(self, record_id: str) -> None:
+        """Xóa một mục tri thức chuyên gia khỏi Qdrant (khi tắt hoặc xóa)."""
+        point_id = self.expert_point_id(record_id)
+        try:
+            self.client.delete(
+                collection_name=self.expert_collection_name,
+                points_selector=PointIdsList(points=[point_id]),
+            )
+            logger.info(f"🗑️ Deleted expert knowledge {record_id} (point={point_id})")
+        except Exception as e:
+            if "doesn't exist" in str(e).lower() or "not found" in str(e).lower() or "404" in str(e):
+                return
+            logger.warning(f"Không thể xóa expert knowledge {record_id} khỏi Qdrant: {e}")
+
+    def search_expert_knowledge(
+        self,
+        query_vector: list[float],
+        top_k: int = 3,
+        score_threshold: float = 0.72,
+    ) -> list[dict]:
+        """Tìm kiếm các mục tri thức đã được chuyên gia hiệu chỉnh liên quan nhất."""
+        try:
+            results = self.client.query_points(
+                collection_name=self.expert_collection_name,
+                query=query_vector,
+                limit=top_k,
+                score_threshold=score_threshold,
+                with_payload=True,
+            )
+        except Exception as e:
+            msg = str(e).lower()
+            if "doesn't exist" in msg or "not found" in msg or "404" in msg:
+                return []
+            logger.warning(f"Expert knowledge vector search skipped: {e}")
+            return []
+
+        return [
+            {
+                "expert_id": r.payload.get("expert_id", ""),
+                "chunk_id": r.payload.get("chunk_id", ""),
+                "question": r.payload.get("question", ""),
+                "improved_answer": r.payload.get("improved_answer", ""),
+                "source_doc": r.payload.get("source_doc", ""),
+                "expert_note": r.payload.get("expert_note", ""),
+                "text": r.payload.get("text", ""),
+                "score": float(r.score),
+                "source_name": r.payload.get("source_name", "Chuyên gia pháp lý thẩm định"),
+                "article": r.payload.get("article", "Chuyên gia hiệu chỉnh"),
+                "clause": r.payload.get("clause", ""),
+                "field_type": "expert_verified",
+                "procedure_type": r.payload.get("procedure_type", "all"),
+                "validity_status": "Còn hiệu lực",
+            }
+            for r in results.points
+        ]
+
+    def scroll_expert_knowledge(self, limit: int = 2000) -> list[dict]:
+        """Đọc toàn bộ tri thức chuyên gia đang hoạt động trong Qdrant để khớp chính xác / từ khóa."""
+        records: list[dict] = []
+        offset = None
+        try:
+            while len(records) < limit:
+                points, offset = self.client.scroll(
+                    collection_name=self.expert_collection_name,
+                    limit=min(256, limit - len(records)),
+                    offset=offset,
+                    with_payload=True,
+                    with_vectors=False,
+                )
+                for p in points:
+                    payload = p.payload or {}
+                    records.append({
+                        "expert_id": payload.get("expert_id", ""),
+                        "chunk_id": payload.get("chunk_id", ""),
+                        "question": payload.get("question", ""),
+                        "improved_answer": payload.get("improved_answer", ""),
+                        "source_doc": payload.get("source_doc", ""),
+                        "expert_note": payload.get("expert_note", ""),
+                        "text": payload.get("text", ""),
+                        "score": 0.0,
+                        "source_name": payload.get("source_name", "Chuyên gia pháp lý thẩm định"),
+                        "article": payload.get("article", "Chuyên gia hiệu chỉnh"),
+                        "clause": payload.get("clause", ""),
+                        "field_type": "expert_verified",
+                        "procedure_type": payload.get("procedure_type", "all"),
+                        "validity_status": "Còn hiệu lực",
+                    })
+                if offset is None or not points:
+                    break
+        except Exception as e:
+            msg = str(e).lower()
+            if "doesn't exist" in msg or "not found" in msg or "404" in msg:
+                return []
+            logger.warning(f"Expert knowledge scroll skipped: {e}")
+            return []
+        return records

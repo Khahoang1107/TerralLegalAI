@@ -3,7 +3,7 @@ TerraLegalAI — Evaluation Models
 SQLAlchemy models cho TestCase và EvaluationRun.
 """
 from datetime import datetime
-from sqlalchemy import Column, String, DateTime, Text, Float, SmallInteger, Integer, ForeignKey
+from sqlalchemy import Column, String, DateTime, Text, Float, SmallInteger, Integer, ForeignKey, Boolean
 from sqlalchemy.dialects.postgresql import JSONB
 
 from backend.app.models.base import Base
@@ -57,6 +57,29 @@ class EvaluationCaseResult(Base):
     auto_status = Column(String(20), nullable=False, default="review")
     manual_status = Column(String(20), nullable=False, default="pending")  # pending/pass/fail
     manual_note = Column(Text, nullable=True)
+    corrected_question = Column(Text, nullable=True)
+    corrected_answer = Column(Text, nullable=True)
+    expert_knowledge_id = Column(String(36), nullable=True, index=True)
     reviewed_by = Column(String(36), nullable=True)
     reviewed_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ExpertKnowledge(Base):
+    """Tri thức Hỏi–Đáp đã được chuyên gia pháp lý cải thiện/phê duyệt để AI học và ưu tiên trả lời."""
+    __tablename__ = "expert_knowledge"
+
+    id = Column(String(36), primary_key=True)
+    test_case_id = Column(String(36), nullable=True, index=True)
+    case_result_id = Column(String(36), nullable=True, index=True)
+    question = Column(Text, nullable=False)
+    improved_answer = Column(Text, nullable=False)
+    source_doc = Column(String(300), nullable=True)
+    procedure_group = Column(String(50), nullable=True)
+    expert_note = Column(Text, nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True, index=True)
+    qdrant_point_id = Column(String(36), nullable=True)
+    created_by = Column(String(36), nullable=True)
+    updated_by = Column(String(36), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
