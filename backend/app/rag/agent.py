@@ -10,7 +10,12 @@ from google import genai
 from google.genai import types
 
 from backend.app.core.config import settings
-from backend.app.core.form_flow import get_missing_fields, order_fields
+from backend.app.core.form_flow import (
+    get_missing_fields,
+    order_fields,
+    get_composite_group_members,
+    build_composite_group_question,
+)
 from backend.app.core.intent_router import detect_digression
 
 logger = logging.getLogger(__name__)
@@ -325,9 +330,10 @@ class FormAgent:
         chat_history: List[Dict[str, str]],
         user_message: str,
         rag_context: str = "",
-        last_asked_field: Optional[Dict[str, str]] = None,
+        last_asked_field: Optional[Dict[str, Any]] = None,
         invalid_fields: Optional[List[str]] = None,
         rag_pipeline: Any = None,
+        asked_composite_groups: Optional[List[str]] = None,
     ) -> FormExtractionResult:
         """
         Uses LLM to extract form fields from the conversation and decide the next step.
@@ -400,27 +406,44 @@ class FormAgent:
             [f for f in missing_personal if f.get("key") not in invalid_set]
         )
         missing_display_lines = []
+        asked_comp_set = set(asked_composite_groups or [])
         if missing_sorted:
-            # CHỈ ĐƯA 1 TRƯỜNG ĐẦU TIÊN VÀO DANH SÁCH ĐỂ BẮT BUỘC LLM PHẢI HỎI ĐÚNG THỨ TỰ
+            # CHỈ ĐƯA 1 TRƯỜNG (HOẶC 1 NHÓM GỘP) ĐẦU TIÊN VÀO DANH SÁCH ĐỂ BẮT BUỘC LLM PHẢI HỎI ĐÚNG THỨ TỰ
             f = missing_sorted[0]
-            req_text = "Bắt buộc" if f.get("required") else "Tùy chọn"
-            
-            grp = f.get("require_one_of_group")
-            if grp:
-                all_group_fields = [gf for gf in personal_fields if gf.get("require_one_of_group") == grp]
-                unskipped_group_fields = [gf for gf in all_group_fields if collected_data.get(gf.get("key", "")) != "__SKIPPED__"]
-                names = " HOẶC ".join([get_friendly_name(gf) for gf in all_group_fields])
+            comp_id = str(f.get("composite_group_id") or "")
+            if comp_id and comp_id not in asked_comp_set and f.get("key") not in invalid_set:
+                comp_members = [
+                    m for m in get_composite_group_members(personal_fields, f)
+                    if m.get("key") in {mf.get("key") for mf in missing_personal}
+                ]
+                comp_name = str(f.get("composite_group_name") or f.get("section_name") or "Nhóm thông tin gộp")
+                comp_q = build_composite_group_question(comp_members, is_first=False)
+                member_summary = ", ".join(f"{get_friendly_name(m)} (key={m.get('key')})" for m in comp_members)
+                line = (
+                    f"  - [NHÓM HỎI GỘP & TỰ BÓC TÁCH] {comp_name} (key đại diện={f.get('key', '')}): "
+                    f"Gồm các trường con: {member_summary}. "
+                    f"BẮT BUỘC hỏi MỘT CÂU GỘP duy nhất: \"{comp_q}\" (đặt next_field_key=\"{f.get('key', '')}\")."
+                )
+                missing_display_lines.append(line)
+            else:
+                req_text = "Bắt buộc" if f.get("required") else "Tùy chọn"
                 
-                if len(unskipped_group_fields) > 1:
-                    req_text = f"Bắt buộc chọn 1 trong nhóm: {names}. Bạn CÓ THỂ hỏi gộp (VD: Bạn có A hoặc B không?), hoặc nếu người dùng không có trường này, HÃY CHO PHÉP lưu '__SKIPPED__' để tiếp tục hỏi trường kia."
-                else:
-                    req_text = f"Bắt buộc (Đại diện cho nhóm {names}. Các lựa chọn kia người dùng đã bỏ qua, nên BẮT BUỘC phải cung cấp trường này HOẶC người dùng có thể đổi ý cung cấp trường đã bỏ qua. Hãy giải thích rõ cho người dùng hiểu. Nếu người dùng đổi ý cung cấp trường kia, HÃY gán vào đúng key của trường kia!)"
-            
-            line = f"  - {get_friendly_name(f)} (key={f.get('key', '')}, {req_text})"
-            if f.get("key") in invalid_set:
-                line += " ← ⚠️ DỮ LIỆU CŨ KHÔNG HỢP LỆ, CẦN HỎI LẠI TRƯỚC TIÊN"
-            line += " <--- (BẮT BUỘC HỎI TRƯỜNG NÀY TIẾP THEO TRONG LƯỢT NÀY)"
-            missing_display_lines.append(line)
+                grp = f.get("require_one_of_group")
+                if grp:
+                    all_group_fields = [gf for gf in personal_fields if gf.get("require_one_of_group") == grp]
+                    unskipped_group_fields = [gf for gf in all_group_fields if collected_data.get(gf.get("key", "")) != "__SKIPPED__"]
+                    names = " HOẶC ".join([get_friendly_name(gf) for gf in all_group_fields])
+                    
+                    if len(unskipped_group_fields) > 1:
+                        req_text = f"Bắt buộc chọn 1 trong nhóm: {names}. Bạn CÓ THỂ hỏi gộp (VD: Bạn có A hoặc B không?), hoặc nếu người dùng không có trường này, HÃY CHO PHÉP lưu '__SKIPPED__' để tiếp tục hỏi trường kia."
+                    else:
+                        req_text = f"Bắt buộc (Đại diện cho nhóm {names}. Các lựa chọn kia người dùng đã bỏ qua, nên BẮT BUỘC phải cung cấp trường này HOẶC người dùng có thể đổi ý cung cấp trường đã bỏ qua. Hãy giải thích rõ cho người dùng hiểu. Nếu người dùng đổi ý cung cấp trường kia, HÃY gán vào đúng key của trường kia!)"
+                
+                line = f"  - {get_friendly_name(f)} (key={f.get('key', '')}, {req_text})"
+                if f.get("key") in invalid_set:
+                    line += " ← ⚠️ DỮ LIỆU CŨ KHÔNG HỢP LỆ, CẦN HỎI LẠI TRƯỚC TIÊN"
+                line += " <--- (BẮT BUỘC HỎI TRƯỜNG NÀY TIẾP THEO TRONG LƯỢT NÀY)"
+                missing_display_lines.append(line)
         missing_display = "\n".join(missing_display_lines) or "  (Không còn trường cá nhân nào thiếu — có thể hoàn thành!)"
 
         # ── Invalid fields notice ─────────────────────────────────────────────
@@ -435,7 +458,24 @@ class FormAgent:
 """
 
         # ── Last asked field hint ─────────────────────────────────────────────
-        if last_asked_field and last_asked_field.get("key"):
+        if last_asked_field and last_asked_field.get("composite_group_id"):
+            comp_members = last_asked_field.get("composite_members") or []
+            member_lines = "\n".join(
+                f"  - {m.get('name', m.get('key', ''))} (key={m.get('key', '')}, {'Bắt buộc' if m.get('required') else 'Tùy chọn'})"
+                for m in comp_members
+            )
+            last_asked_str = f"""
+### 🧩 NHÓM THÔNG TIN GỘP BẠN VỪA HỎI TRONG LƯỢT TRƯỚC (BÓC TÁCH NHIỀU TRƯỜNG CON):
+Nhóm: {last_asked_field.get('name', '')}
+Các trường con cần tự động bóc tách từ câu trả lời của người dùng:
+{member_lines}
+→ Tin nhắn cuối của người dùng là câu trả lời GỘP cho nhóm trên.
+→ BẮT BUỘC BÓC TÁCH câu trả lời của người dùng và gán ĐỒNG THỜI vào TẤT CẢ các key trường con tương ứng trong `extracted_fields` (ví dụ: tách địa chỉ đầy đủ thành Số nhà, Đường/phố, Ấp/Thôn, Xã/Phường, Quận/Huyện, Tỉnh/TP; hoặc tách thông tin CCCD thành Số CCCD, Ngày cấp, Nơi cấp...).
+→ Chỉ trích xuất đúng phần giá trị của từng ô con, KHÔNG dồn cả chuỗi dài vào một ô con.
+→ Với các trường con TÙY CHỌN (hoặc số nhà/đường/ngõ không có ở địa chỉ nông thôn) mà người dùng không đề cập: gán `"__SKIPPED__"` để không hỏi lại lắt nhắt.
+→ Với trường con BẮT BUỘC mà người dùng thực sự thiếu: KHÔNG bịa đặt, để trống (không đưa vào extracted_fields) để hệ thống hỏi bổ sung đúng trường đó.
+"""
+        elif last_asked_field and last_asked_field.get("key"):
             last_asked_str = f"""
 ### TRƯỜNG BẠN VỪA HỎI TRONG LƯỢT TRƯỚC:
 Key: {last_asked_field['key']}

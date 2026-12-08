@@ -3013,7 +3013,7 @@ function ReportsView() {
 type FormSection = {
   id: string;
   name: string;
-  mode: "always" | "yes_no" | "one_of";
+  mode: "always" | "yes_no" | "one_of" | "composite";
   question: string;
   pdfBehavior: "none" | "checkboxes";
   tickYesField: string;
@@ -3645,18 +3645,19 @@ function FormsView() {
     const sectionsMap = new Map<string, FormSection>();
     
     physical.forEach((f: any) => {
-      let gId = f.alternative_group_id || f.condition_group_id || f.section_id;
+      let gId = f.composite_group_id || f.alternative_group_id || f.condition_group_id || f.section_id;
       if (!gId && f.derived_from && typeof f.derived_from === "object" && String(f.derived_from.field || "").startsWith("section_condition_")) {
         gId = String(f.derived_from.field).replace("section_condition_", "");
       }
       if (!gId) return;
       if (!sectionsMap.has(gId)) {
+        const isComposite = Boolean(f.composite_group_id);
         const isOneOf = Boolean(f.alternative_group_id);
         const isYesNo = Boolean(f.condition_group_id);
-        const mode: "always" | "yes_no" | "one_of" = isOneOf ? "one_of" : isYesNo ? "yes_no" : "always";
-        const name = f.alternative_group_name || f.condition_group_name || f.section_name || "Nhóm logic";
+        const mode: "always" | "yes_no" | "one_of" | "composite" = isComposite ? "composite" : isOneOf ? "one_of" : isYesNo ? "yes_no" : "always";
+        const name = f.composite_group_name || f.alternative_group_name || f.condition_group_name || f.section_name || "Nhóm logic";
         const virtual = rawFields.find((c: any) => c.is_virtual && c.key === `section_condition_${gId}`);
-        const question = virtual?.name || f.question_group || "";
+        const question = f.composite_question || virtual?.name || f.question_group || "";
         sectionsMap.set(gId, {
           id: gId,
           name,
@@ -3780,11 +3781,23 @@ function FormsView() {
     closeEdit(); setStep(2); setShowModal(true);
   };
 
-  const addEditSectionPreset = (preset: "always" | "yes_no_none" | "yes_no_tick" | "one_of") => {
+  const addEditSectionPreset = (preset: "always" | "yes_no_none" | "yes_no_tick" | "one_of" | "composite") => {
     const id = `section_${Date.now()}`;
     let newSec: FormSection;
     if (preset === "always") {
       newSec = { id, name: "", mode: "always", question: "", pdfBehavior: "none", tickYesField: "", tickNoField: "", oneOfStyle: "fields", branches: [] };
+    } else if (preset === "composite") {
+      newSec = {
+        id,
+        name: "",
+        mode: "composite",
+        question: "",
+        pdfBehavior: "none",
+        tickYesField: "",
+        tickNoField: "",
+        oneOfStyle: "fields",
+        branches: [],
+      };
     } else if (preset === "yes_no_none") {
       newSec = { id, name: "", mode: "yes_no", question: "", pdfBehavior: "none", tickYesField: "", tickNoField: "", oneOfStyle: "fields", branches: [] };
     } else if (preset === "yes_no_tick") {
@@ -3815,11 +3828,14 @@ function FormsView() {
     setEditSections(prev => prev.filter(s => s.id !== sectionId));
     setEditFields(prev => prev.map(f => {
       const isDerived = f.derived_from?.field === `section_condition_${sectionId}`;
-      if (f.section_id === sectionId || f.condition_group_id === sectionId || f.alternative_group_id === sectionId || isDerived) {
+      if (f.section_id === sectionId || f.composite_group_id === sectionId || f.condition_group_id === sectionId || f.alternative_group_id === sectionId || isDerived) {
         const next = { ...f };
         delete next.section_id;
         delete next.section_name;
         delete next.question_group;
+        delete next.composite_group_id;
+        delete next.composite_group_name;
+        delete next.composite_question;
         delete next.condition_group_id;
         delete next.condition_group_name;
         delete next.condition_behavior;
@@ -3876,6 +3892,7 @@ function FormsView() {
       if (f.key !== fieldKey) return f;
       const next = { ...f };
       delete next.section_id; delete next.section_name; delete next.question_group;
+      delete next.composite_group_id; delete next.composite_group_name; delete next.composite_question;
       delete next.condition_group_id; delete next.condition_group_name; delete next.condition_behavior;
       delete next.alternative_group_id; delete next.alternative_group_name; delete next.alternative_branch_name; delete next.derived_from;
       if (typeof next.depends_on === "object" && String(next.depends_on?.field || "").startsWith("section_condition_")) next.depends_on = null;
@@ -3884,6 +3901,16 @@ function FormsView() {
 
       if (sec.mode === "always") {
         return { ...next, section_id: sec.id, section_name: sec.name, question_group: sec.question };
+      }
+      if (sec.mode === "composite") {
+        return {
+          ...next,
+          section_id: sec.id,
+          section_name: sec.name,
+          composite_group_id: sec.id,
+          composite_group_name: sec.name,
+          composite_question: sec.question,
+        };
       }
       if (sec.mode === "yes_no") {
         const beh = behavior || next.condition_behavior || "yes";
@@ -3962,7 +3989,7 @@ function FormsView() {
         }
         
         const sec = editSections.find(s =>
-          s.id === (res.section_id || res.condition_group_id || res.alternative_group_id) ||
+          s.id === (res.composite_group_id || res.section_id || res.condition_group_id || res.alternative_group_id) ||
           (s.mode === "yes_no" && s.pdfBehavior === "checkboxes" && (s.tickYesField === res.key || s.tickNoField === res.key)) ||
           (s.mode === "one_of" && s.oneOfStyle === "branches" && s.branches.some(b => b.fieldIds.includes(res.key)))
         );
@@ -3973,6 +4000,23 @@ function FormsView() {
             res.section_id = sec.id;
             res.section_name = sec.name.trim();
             res.question_group = sec.question.trim();
+            delete res.composite_group_id;
+            delete res.composite_group_name;
+            delete res.composite_question;
+            delete res.condition_group_id;
+            delete res.condition_group_name;
+            delete res.condition_behavior;
+            delete res.alternative_group_id;
+            delete res.alternative_group_name;
+            delete res.alternative_branch_name;
+            delete res.derived_from;
+          } else if (sec.mode === "composite") {
+            res.section_id = sec.id;
+            res.section_name = sec.name.trim();
+            res.composite_group_id = sec.id;
+            res.composite_group_name = sec.name.trim();
+            res.composite_question = sec.question.trim();
+            delete res.question_group;
             delete res.condition_group_id;
             delete res.condition_group_name;
             delete res.condition_behavior;
@@ -3985,6 +4029,9 @@ function FormsView() {
             res.section_name = sec.name.trim();
             res.condition_group_id = sec.id;
             res.condition_group_name = sec.name.trim();
+            delete res.composite_group_id;
+            delete res.composite_group_name;
+            delete res.composite_question;
             delete res.alternative_group_id;
             delete res.alternative_group_name;
             delete res.alternative_branch_name;
@@ -4012,6 +4059,9 @@ function FormsView() {
             delete res.section_id;
             delete res.section_name;
             delete res.question_group;
+            delete res.composite_group_id;
+            delete res.composite_group_name;
+            delete res.composite_question;
             delete res.condition_group_id;
             delete res.condition_group_name;
             delete res.condition_behavior;
@@ -4034,6 +4084,9 @@ function FormsView() {
           delete res.section_id;
           delete res.section_name;
           delete res.question_group;
+          delete res.composite_group_id;
+          delete res.composite_group_name;
+          delete res.composite_question;
           delete res.condition_group_id;
           delete res.condition_group_name;
           delete res.condition_behavior;
@@ -4757,7 +4810,7 @@ function FormsView() {
                               .filter(item => item.mode === "one_of" && item.oneOfStyle === "branches")
                               .flatMap(item => item.branches.map(branch => ({ section: item, branch })))
                               .find(item => item.branch.fieldIds.includes(field.key));
-                            const sec = editSections.find(s => s.id === (field.section_id || field.condition_group_id || field.alternative_group_id));
+                            const sec = editSections.find(s => s.id === (field.composite_group_id || field.section_id || field.condition_group_id || field.alternative_group_id));
                             const hasGroup = Boolean(sec || tickGroup || alternativeBranch);
 
                             const hasAdvanced = Boolean(
@@ -4887,6 +4940,7 @@ function FormsView() {
                                         (() => {
                                           if (tickGroup) return `tick:${tickGroup.id}:${tickGroup.tickYesField === field.key ? "yes" : "no"}`;
                                           if (alternativeBranch) return `branch:${alternativeBranch.section.id}:${alternativeBranch.branch.id}`;
+                                          if (field.composite_group_id) return `composite:${field.composite_group_id}`;
                                           if (field.alternative_group_id) return `one_of:${field.alternative_group_id}`;
                                           if (field.condition_group_id) return `yes_no:${field.condition_group_id}:${field.condition_behavior || "yes"}`;
                                           if (field.section_id) return `always:${field.section_id}`;
@@ -4901,6 +4955,7 @@ function FormsView() {
                                             if (item.key !== field.key) return item;
                                             const next = { ...item };
                                             delete next.section_id; delete next.section_name; delete next.question_group;
+                                            delete next.composite_group_id; delete next.composite_group_name; delete next.composite_question;
                                             delete next.condition_group_id; delete next.condition_group_name; delete next.condition_behavior; delete next.derived_from;
                                             delete next.alternative_group_id; delete next.alternative_group_name; delete next.alternative_branch_name;
                                             if (typeof next.depends_on === "object" && String(next.depends_on?.field || "").startsWith("section_condition_")) next.depends_on = null;
@@ -4922,7 +4977,7 @@ function FormsView() {
                                         const targetSec = editSections.find(s => s.id === gId);
                                         if (!targetSec) return;
 
-                                        if (type === "always") {
+                                        if (type === "always" || type === "composite") {
                                           toggleEditGroupMember(targetSec, field.key, true);
                                         } else if (type === "yes_no") {
                                           toggleEditGroupMember(targetSec, field.key, true, undefined, extra as "yes" | "no" | "always");
@@ -4945,6 +5000,9 @@ function FormsView() {
                                       {editSections.map(s => {
                                         if (s.mode === "always") {
                                           return <option key={s.id} value={`always:${s.id}`}>🟢 Cụm: {s.name || "Chưa đặt tên"}</option>;
+                                        }
+                                        if (s.mode === "composite") {
+                                          return <option key={s.id} value={`composite:${s.id}`}>🧩 Hỏi gộp: {s.name || "Chưa đặt tên"}</option>;
                                         }
                                         if (s.mode === "yes_no") {
                                           return (
@@ -5138,6 +5196,7 @@ function FormsView() {
                               }}>
                                 {([
                                   ["always", "🟢 Cụm thông tin", "Hỏi theo thứ tự, có câu dẫn giới thiệu"],
+                                  ["composite", "🧩 Hỏi gộp & Tự bóc tách", "Hỏi 1 thông tin lớn (VD: địa chỉ đầy đủ), AI tự tách điền vào các ô con"],
                                   ["yes_no_none", "🔀 Có/Không (mở nhánh)", "Nếu Không thì bỏ qua nhóm, không ghi PDF"],
                                   ["yes_no_tick", "✅ Có/Không (tự tick PDF)", "Hỏi Có/Không rồi tự đánh dấu vào 2 ô checkbox"],
                                   ["one_of", "◉ Chỉ cần một (Hoặc)", "Chỉ cần trả lời 1 trong nhiều trường con"]
@@ -5183,14 +5242,14 @@ function FormsView() {
                           {editSections.map(section => {
                             const memberKeys = section.mode === "one_of" && section.oneOfStyle === "branches"
                               ? section.branches.flatMap(branch => branch.fieldIds)
-                              : physicalFields.filter(f => (section.mode === "one_of" ? f.alternative_group_id : f.section_id) === section.id).map(f => f.key);
+                              : physicalFields.filter(f => (section.mode === "one_of" ? f.alternative_group_id : section.mode === "composite" ? (f.composite_group_id || f.section_id) : f.section_id) === section.id).map(f => f.key);
                             const checkGap = (keys: string[]) => {
                               const indices = physicalFields
                                 .map((f, idx) => keys.includes(f.key) ? idx : -1)
                                 .filter(idx => idx >= 0);
                               return indices.length > 1 && (indices[indices.length - 1] - indices[0] + 1 !== indices.length);
                             };
-                            const hasGap = section.mode === "always"
+                            const hasGap = section.mode === "always" || section.mode === "composite"
                               ? checkGap(memberKeys)
                               : section.mode === "yes_no"
                                 ? (checkGap(physicalFields.filter(f => f.section_id === section.id && (typeof f.depends_on === "object" ? f.depends_on?.value !== false : true)).map(f => f.key)) ||
@@ -5211,7 +5270,7 @@ function FormsView() {
                                 {/* Group Card Header */}
                                 <div style={{
                                   padding: "10px 12px",
-                                  background: section.mode === "always" ? "#f0fdf4" : section.mode === "yes_no" ? "#eff6ff" : "#fff7ed",
+                                  background: section.mode === "always" ? "#f0fdf4" : section.mode === "composite" ? "#f5f3ff" : section.mode === "yes_no" ? "#eff6ff" : "#fff7ed",
                                   borderBottom: isCollapsed ? "none" : "1px solid #f1f5f9",
                                   display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8
                                 }}>
@@ -5219,11 +5278,11 @@ function FormsView() {
                                     <span style={{
                                       fontSize: "0.7rem", fontWeight: 700, padding: "2px 6px", borderRadius: 4,
                                       background: "#fff",
-                                      color: section.mode === "always" ? "#16a34a" : section.mode === "yes_no" ? "#2563eb" : "#ea580c",
-                                      border: `1px solid ${section.mode === "always" ? "#bbf7d0" : section.mode === "yes_no" ? "#bfdbfe" : "#fed7aa"}`,
+                                      color: section.mode === "always" ? "#16a34a" : section.mode === "composite" ? "#7c3aed" : section.mode === "yes_no" ? "#2563eb" : "#ea580c",
+                                      border: `1px solid ${section.mode === "always" ? "#bbf7d0" : section.mode === "composite" ? "#ddd6fe" : section.mode === "yes_no" ? "#bfdbfe" : "#fed7aa"}`,
                                       flexShrink: 0
                                     }}>
-                                      {section.mode === "always" ? "🟢 Cụm" : section.mode === "yes_no" ? (section.pdfBehavior === "checkboxes" ? "✅ Tick PDF" : "🔀 Có/Không") : "◉ Hoặc"}
+                                      {section.mode === "always" ? "🟢 Cụm" : section.mode === "composite" ? "🧩 Hỏi gộp" : section.mode === "yes_no" ? (section.pdfBehavior === "checkboxes" ? "✅ Tick PDF" : "🔀 Có/Không") : "◉ Hoặc"}
                                     </span>
                                     <span style={{ fontSize: "0.82rem", fontWeight: 700, color: "#1e293b", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                                       {section.name || "(Chưa đặt tên nhóm)"}
@@ -5292,13 +5351,14 @@ function FormsView() {
                                             const val = e.target.value;
                                             setEditSections(prev => prev.map(s => s.id === section.id ? { ...s, name: val } : s));
                                             setEditFields(prev => prev.map(f => {
+                                              if (f.composite_group_id === section.id) return { ...f, composite_group_name: val, section_name: val };
                                               if (f.alternative_group_id === section.id) return { ...f, alternative_group_name: val };
                                               if (f.condition_group_id === section.id) return { ...f, condition_group_name: val };
                                               if (f.section_id === section.id) return { ...f, section_name: val };
                                               return f;
                                             }));
                                           }}
-                                          placeholder="VD: Thông tin thửa đất"
+                                          placeholder={section.mode === "composite" ? "VD: Địa chỉ người sử dụng đất" : "VD: Thông tin thửa đất"}
                                           style={{ width: "100%", padding: "6px 8px", border: "1px solid #cbd5e1", borderRadius: 5, fontSize: "0.78rem" }}
                                         />
                                       </div>
@@ -5312,7 +5372,7 @@ function FormsView() {
                                             const val = e.target.value;
                                             setEditSections(prev => prev.map(s => s.id === section.id ? { ...s, parent_category: val } : s));
                                             setEditFields(prev => prev.map(f => {
-                                              if (f.alternative_group_id === section.id || f.condition_group_id === section.id || f.section_id === section.id) {
+                                              if (f.composite_group_id === section.id || f.alternative_group_id === section.id || f.condition_group_id === section.id || f.section_id === section.id) {
                                                 return { ...f, parent_category: val };
                                               }
                                               return f;
@@ -5329,12 +5389,13 @@ function FormsView() {
                                         <select
                                           value={section.mode}
                                           onChange={e => {
-                                            const mode = e.target.value as "always" | "yes_no" | "one_of";
+                                            const mode = e.target.value as "always" | "yes_no" | "one_of" | "composite";
                                             setEditSections(prev => prev.map(s => s.id === section.id ? { ...s, mode } : s));
                                           }}
                                           style={{ padding: "6px 8px", border: "1px solid #cbd5e1", borderRadius: 5, fontSize: "0.78rem", background: "#fff" }}
                                         >
                                           <option value="always">🟢 Cụm thông tin</option>
+                                          <option value="composite">🧩 Hỏi gộp & Tự bóc tách</option>
                                           <option value="yes_no">🔀 Có/Không</option>
                                           <option value="one_of">◉ Chỉ cần một (Hoặc)</option>
                                         </select>
@@ -5343,7 +5404,13 @@ function FormsView() {
 
                                     <div>
                                       <label style={{ display: "block", fontSize: "0.7rem", fontWeight: 600, color: "#475569", marginBottom: 3 }}>
-                                        {section.mode === "always" ? "Câu dẫn trước cụm:" : section.mode === "yes_no" ? "Câu hỏi Có/Không của AI:" : "Câu hỏi chọn một:"}
+                                        {section.mode === "always"
+                                          ? "Câu dẫn trước cụm:"
+                                          : section.mode === "composite"
+                                            ? "Câu hỏi lớn AI hỏi 1 lần (tự bóc tách điền các ô con):"
+                                            : section.mode === "yes_no"
+                                              ? "Câu hỏi Có/Không của AI:"
+                                              : "Câu hỏi chọn một:"}
                                       </label>
                                       <input
                                         value={section.question}
@@ -5352,18 +5419,28 @@ function FormsView() {
                                           setEditSections(prev => prev.map(s => s.id === section.id ? { ...s, question: val } : s));
                                           if (section.mode === "always") {
                                             setEditFields(prev => prev.map(f => f.section_id === section.id ? { ...f, question_group: val } : f));
+                                          } else if (section.mode === "composite") {
+                                            setEditFields(prev => prev.map(f => (f.composite_group_id === section.id || f.section_id === section.id) ? { ...f, composite_question: val } : f));
                                           }
                                         }}
                                         placeholder={
                                           section.mode === "always"
                                             ? "VD: Sau đây là thông tin về thửa đất:"
-                                            : section.mode === "yes_no"
-                                              ? "VD: Bạn đã có giấy chứng nhận quyền sử dụng đất chưa?"
-                                              : "VD: Bạn muốn dùng loại giấy tờ nào?"
+                                            : section.mode === "composite"
+                                              ? "VD: Bạn vui lòng cung cấp địa chỉ đầy đủ (số nhà, đường, ấp/thôn, xã/phường, huyện/quận, tỉnh/TP) nhé?"
+                                              : section.mode === "yes_no"
+                                                ? "VD: Bạn đã có giấy chứng nhận quyền sử dụng đất chưa?"
+                                                : "VD: Bạn muốn dùng loại giấy tờ nào?"
                                         }
                                         style={{ width: "100%", padding: "6px 8px", border: "1px solid #cbd5e1", borderRadius: 5, fontSize: "0.78rem" }}
                                       />
                                     </div>
+
+                                    {section.mode === "composite" && (
+                                      <div style={{ padding: "8px 10px", background: "#f5f3ff", border: "1px solid #ddd6fe", borderRadius: 6, fontSize: "0.71rem", color: "#5b21b6", lineHeight: 1.45 }}>
+                                        <strong>✨ Cách hoạt động:</strong> Thay vì hỏi lắt nhắt từng ô, AI sẽ hỏi <strong>1 câu gộp duy nhất</strong> ở trên. Khi người dân trả lời một thông tin đầy đủ (VD: <em>&quot;123 Lê Lợi, ấp Tân Bình, xã Tân Hạnh, huyện Long Hồ, tỉnh Vĩnh Long&quot;</em>), AI tự động bóc tách và điền vào tất cả các trường con đã chọn bên dưới. Các ô tùy chọn không có (như số nhà ở nông thôn) sẽ tự động bỏ qua.
+                                      </div>
+                                    )}
 
                                     {/* One_of Branches Config */}
                                     {section.mode === "one_of" && (
@@ -5595,7 +5672,7 @@ function FormsView() {
                           {(() => {
                             const sectionMembers = (sec: FormSection) => sec.mode === "one_of" && sec.oneOfStyle === "branches"
                               ? physicalFields.filter(f => sec.branches.some(branch => branch.fieldIds.includes(f.key)))
-                              : physicalFields.filter(f => (sec.mode === "one_of" ? f.alternative_group_id : f.section_id) === sec.id);
+                              : physicalFields.filter(f => (sec.mode === "one_of" ? f.alternative_group_id : sec.mode === "composite" ? (f.composite_group_id || f.section_id) : f.section_id) === sec.id);
 
                             type TimelineEntry =
                               | { kind: "chapter"; title: string }
@@ -5643,7 +5720,7 @@ function FormsView() {
                                 continue;
                               }
 
-                              const sec = editSections.find(s => s.mode === "always" && s.id === field.section_id);
+                              const sec = editSections.find(s => (s.mode === "always" || s.mode === "composite") && (s.id === field.section_id || s.id === field.composite_group_id));
                               if (sec) {
                                 if (sec.parent_category && sec.parent_category !== currentChapter) {
                                   currentChapter = sec.parent_category;
@@ -5654,7 +5731,7 @@ function FormsView() {
                                 while (j < physicalFields.length) {
                                   if (conditionAnchorMap.has(j)) break;
                                   const nextF = physicalFields[j];
-                                  if (nextF.section_id === sec.id && !handledResultTickKeys.has(nextF.key) && !conditionMemberKeys.has(nextF.key)) {
+                                  if ((nextF.section_id === sec.id || nextF.composite_group_id === sec.id) && !handledResultTickKeys.has(nextF.key) && !conditionMemberKeys.has(nextF.key)) {
                                     run.push(nextF);
                                     j++;
                                   } else {
@@ -5723,17 +5800,18 @@ function FormsView() {
                               const { section, members, isContinuation } = entry;
                               const isYesNo = section.mode === "yes_no";
                               const isOneOf = section.mode === "one_of";
+                              const isComposite = section.mode === "composite";
                               const memberText = (items: typeof physicalFields) => items.map(f => f.name || f.key).join(" → ") || "chưa có trường";
 
                               return (
                                 <div key={`flow-section-${section.id}-${index}`} style={{ position: "relative", zIndex: 1 }}>
-                                  <div style={{ position: "absolute", left: -21, top: 6, width: 16, height: 16, borderRadius: "50%", background: isYesNo ? "#2563eb" : isOneOf ? "#ea580c" : "#16a34a", color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", fontSize: "0.55rem", fontWeight: 700, boxShadow: "0 0 0 3px #fff" }}>
+                                  <div style={{ position: "absolute", left: -21, top: 6, width: 16, height: 16, borderRadius: "50%", background: isYesNo ? "#2563eb" : isOneOf ? "#ea580c" : isComposite ? "#7c3aed" : "#16a34a", color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", fontSize: "0.55rem", fontWeight: 700, boxShadow: "0 0 0 3px #fff" }}>
                                     {counter}
                                   </div>
-                                  <div style={{ background: "#fff", border: `1px solid ${isContinuation ? "#cbd5e1" : "#e2e8f0"}`, borderRadius: 8, padding: "10px 12px", boxShadow: "0 1px 3px rgba(0,0,0,0.03)" }}>
+                                  <div style={{ background: "#fff", border: `1px solid ${isComposite ? "#ddd6fe" : isContinuation ? "#cbd5e1" : "#e2e8f0"}`, borderRadius: 8, padding: "10px 12px", boxShadow: "0 1px 3px rgba(0,0,0,0.03)" }}>
                                     <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 5 }}>
-                                      <span style={{ fontSize: "0.68rem", fontWeight: 700, color: isYesNo ? "#2563eb" : isOneOf ? "#ea580c" : "#16a34a" }}>
-                                        {isYesNo ? "🔀 Có/Không" : isOneOf ? "◉ Chọn một" : "🟢 Cụm"}
+                                      <span style={{ fontSize: "0.68rem", fontWeight: 700, color: isYesNo ? "#2563eb" : isOneOf ? "#ea580c" : isComposite ? "#7c3aed" : "#16a34a" }}>
+                                        {isYesNo ? "🔀 Có/Không" : isOneOf ? "◉ Chọn một" : isComposite ? "🧩 Hỏi gộp & Tự bóc tách" : "🟢 Cụm"}
                                       </span>
                                       <strong style={{ fontSize: "0.78rem", color: "#1e293b" }}>
                                         {section.name || "(Chưa đặt tên)"} {isContinuation ? <span style={{ fontSize: "0.7rem", color: "#64748b", fontWeight: 500 }}>(phần tiếp theo)</span> : ""}
@@ -5745,14 +5823,16 @@ function FormsView() {
                                       )}
                                       <span style={{ marginLeft: "auto", fontSize: "0.66rem", color: "#64748b" }}>{members.length} trường</span>
                                     </div>
-                                    <div style={{ fontSize: "0.73rem", color: "#334155", background: "#f8fafc", padding: "6px 8px", borderRadius: 5, marginBottom: 6 }}>
-                                      🗣️ AI hỏi: “{isContinuation
+                                    <div style={{ fontSize: "0.73rem", color: "#334155", background: isComposite ? "#f5f3ff" : "#f8fafc", padding: "6px 8px", borderRadius: 5, marginBottom: 6 }}>
+                                      🗣️ {isComposite ? "AI hỏi 1 lần:" : "AI hỏi:"} “{isContinuation
                                         ? `Sau đây là các thông tin tiếp theo của ${section.name}:`
                                         : (section.question || (isYesNo
                                           ? `Bạn có ${section.name || "thông tin này"} không?`
                                           : isOneOf
                                             ? `Bạn muốn chọn ${(section.oneOfStyle === "branches" ? section.branches.map(b => b.name) : members.map(m => m.name)).join(" hay ")}?`
-                                            : `Sau đây là ${section.name || "các thông tin cần cung cấp"}:`))}”
+                                            : isComposite
+                                              ? `Bạn vui lòng cung cấp đầy đủ thông tin ${section.name || "nhóm này"} (gồm: ${members.map(m => m.name).join(", ")}) nhé?`
+                                              : `Sau đây là ${section.name || "các thông tin cần cung cấp"}:`))}”
                                     </div>
                                     {isYesNo ? (
                                       <div style={{ display: "grid", gap: 4, fontSize: "0.69rem" }}>
@@ -5767,6 +5847,10 @@ function FormsView() {
                                             <strong>{b.name || "Nhánh chưa đặt tên"}:</strong> {memberText(physicalFields.filter(f => b.fieldIds.includes(f.key)))}
                                           </div>
                                         ))}
+                                      </div>
+                                    ) : isComposite ? (
+                                      <div style={{ fontSize: "0.69rem", color: "#5b21b6", background: "#faf5ff", padding: "5px 8px", borderRadius: 4, lineHeight: 1.5 }}>
+                                        <strong>✨ Tự bóc tách điền đồng thời vào các ô con:</strong> {members.map(f => f.name || f.key).join(" · ") || "chưa có trường"}
                                       </div>
                                     ) : (
                                       <div style={{ fontSize: "0.69rem", color: "#475569", lineHeight: 1.5 }}>

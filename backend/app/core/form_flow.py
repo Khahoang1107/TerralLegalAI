@@ -148,7 +148,12 @@ def order_fields(fields: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 ord_val = None
             if ord_val is None:
                 ord_val = (index + 1) * 100
-            sec_id = f.get("section_id") or f.get("alternative_group_id") or f.get("condition_group_id")
+            sec_id = (
+                f.get("section_id")
+                or f.get("composite_group_id")
+                or f.get("alternative_group_id")
+                or f.get("condition_group_id")
+            )
             dep = f.get("depends_on")
             dep_key = dep.get("field") if isinstance(dep, dict) else None
             derived = f.get("derived_from")
@@ -446,7 +451,12 @@ def prepend_group_introduction(fields, candidate_key, reply, introduced_groups):
     """Show a configured cluster introduction once, before its first question."""
     introduced = list(introduced_groups or [])
     field = next((f for f in fields if f.get("key") == candidate_key), None)
-    if not field or field.get("condition_group_id") or field.get("alternative_group_id"):
+    if (
+        not field
+        or field.get("condition_group_id")
+        or field.get("alternative_group_id")
+        or field.get("composite_group_id")
+    ):
         return reply, introduced
     group = field.get("section_id")
     introduction = str(field.get("question_group") or "").strip()
@@ -458,6 +468,230 @@ def prepend_group_introduction(fields, candidate_key, reply, introduced_groups):
         reply = f"{introduction}\n\n{reply}"
     introduced.append(str(group))
     return reply, introduced
+
+
+# ─── Composite Group Helpers (1 Big Input → Auto-Split Sub-fields) ────────────
+
+_OPTIONAL_COMPOSITE_SUBFIELD_MARKERS = (
+    "số nhà", "so nha", "tòa nhà", "toa nha",
+    "đường", "duong", "phố", "pho", "ngõ", "ngo", "hẻm", "hem",
+    "tổ", "to ", "thôn", "thon", "ấp", "ap ", "khóm", "khom", "khu phố", "khu pho", "bản", "buôn",
+)
+
+
+def get_composite_group_members(
+    fields: Iterable[Dict[str, Any]],
+    field_or_key: Dict[str, Any] | str,
+) -> List[Dict[str, Any]]:
+    """Return ordered physical fields belonging to the same composite group."""
+    ordered = order_fields(fields)
+    if isinstance(field_or_key, dict):
+        target = field_or_key
+    else:
+        target = next(
+            (f for f in ordered if str(f.get("key", "")) == str(field_or_key)),
+            None,
+        )
+    if not target or not target.get("composite_group_id"):
+        return []
+    group_id = str(target["composite_group_id"])
+    return [
+        f for f in ordered
+        if not f.get("is_virtual") and str(f.get("composite_group_id") or "") == group_id
+    ]
+
+
+def build_composite_group_question(
+    members: Iterable[Dict[str, Any]],
+    is_first: bool = False,
+) -> str:
+    """Build the single big prompt for a composite group (e.g. full address -> sub-fields)."""
+    member_list = list(members)
+    if not member_list:
+        return "Bạn vui lòng cung cấp đầy đủ thông tin cho phần này nhé?"
+
+    configured_q = next(
+        (str(m.get("composite_question") or "").strip() for m in member_list if str(m.get("composite_question") or "").strip()),
+        "",
+    )
+    if configured_q:
+        q = configured_q
+        if not q.endswith(("?", ":", ".")):
+            q += "?"
+        if is_first and len(q) > 1:
+            return q[0].lower() + q[1:]
+        return q
+
+    group_name = next(
+        (str(m.get("composite_group_name") or m.get("section_name") or "").strip() for m in member_list if str(m.get("composite_group_name") or m.get("section_name") or "").strip()),
+        "nhóm thông tin này",
+    )
+    names: List[str] = []
+    for m in member_list:
+        raw_name = str(m.get("name") or m.get("key") or "").strip()
+        clean_name = _LABEL_RE.sub("", raw_name, count=1).strip(" .:-")
+        if clean_name:
+            names.append(clean_name)
+
+    parts_hint = f" (gồm: {', '.join(names)})" if names else ""
+    q = f"bạn vui lòng cung cấp đầy đủ thông tin **{group_name}**{parts_hint} trong một câu trả lời nhé?"
+    if not is_first:
+        q = q[0].upper() + q[1:]
+    return q
+
+
+def _classify_address_slot(field_name: str) -> str | None:
+    """Classify a Vietnamese address sub-field into a canonical slot."""
+    n = (field_name or "").strip().lower()
+    if any(k in n for k in ("số nhà", "so nha", "tòa nhà", "toa nha")):
+        return "house_number"
+    if any(k in n for k in ("đường", "duong", "phố", "pho", "ngõ", "ngo", "hẻm", "hem")) and "khu phố" not in n and "thành phố" not in n:
+        return "street"
+    if any(k in n for k in ("ấp", "thôn", "khóm", "tổ", "khu phố", "bản", "buôn", "xóm", "làng")):
+        return "hamlet"
+    if "tỉnh" in n or ("thành phố" in n and "trực thuộc" in n) or "tỉnh/tp" in n or "tỉnh/thành" in n:
+        return "province"
+    if any(k in n for k in ("huyện", "quận", "thị xã")):
+        return "district"
+    if any(k in n for k in ("xã", "phường", "thị trấn")):
+        return "ward"
+    if "thành phố" in n or "tp" in n:
+        return "district_or_province"
+    return None
+
+
+def extract_composite_address_deterministic(
+    text: str,
+    members: Iterable[Dict[str, Any]],
+) -> Dict[str, str]:
+    """Best-effort Vietnamese address splitter for composite address groups.
+
+    Used as a deterministic complement to LLM extraction so rural and urban
+    addresses like "123 Lê Lợi, ấp Tân Bình, xã Tân Hạnh, huyện Long Hồ, tỉnh Vĩnh Long"
+    reliably populate their sub-fields.
+    """
+    member_list = list(members)
+    if not text or not member_list:
+        return {}
+
+    slot_to_key: Dict[str, str] = {}
+    for m in member_list:
+        key = str(m.get("key") or "")
+        slot = _classify_address_slot(str(m.get("name") or m.get("description") or ""))
+        if key and slot and slot not in slot_to_key:
+            slot_to_key[slot] = key
+
+    # Only run when the composite group actually looks like an address group (>= 2 address slots)
+    if len(slot_to_key) < 2:
+        return {}
+
+    raw_parts = [p.strip(" .;-") for p in re.split(r"[,;\n]+", text) if p.strip(" .;-")]
+    if not raw_parts:
+        return {}
+
+    extracted_slots: Dict[str, str] = {}
+    remaining: List[str] = []
+
+    for part in raw_parts:
+        low = part.lower()
+        if re.match(r"^(?:tỉnh|tp\.?\s*hồ\s*chí\s*minh|tp\.?\s*hà\s*nội|tp\.?\s*cần\s*thơ|tp\.?\s*đà\s*nẵng|tp\.?\s*hải\s*phòng|thành\s*phố\s*(?:hồ\s*chí\s*minh|hà\s*nội|cần\s*thơ|đà\s*nẵng|hải\s*phòng))\b", low):
+            extracted_slots.setdefault("province", part)
+        elif re.match(r"^(?:huyện|quận|thị\s*xã|tx\.?|thành\s*phố|tp\.?)\s+", low):
+            if "district" in slot_to_key and "district" not in extracted_slots:
+                extracted_slots["district"] = part
+            elif "province" in slot_to_key and "province" not in extracted_slots:
+                extracted_slots["province"] = part
+            else:
+                remaining.append(part)
+        elif re.match(r"^(?:xã|phường|thị\s*trấn|tt\.?)\s+", low):
+            extracted_slots.setdefault("ward", part)
+        elif re.match(r"^(?:ấp|thôn|khóm|tổ|khu\s*phố|kp\.?|bản|buôn|xóm)\s+", low):
+            if "hamlet" in extracted_slots:
+                extracted_slots["hamlet"] = f"{extracted_slots['hamlet']}, {part}"
+            else:
+                extracted_slots["hamlet"] = part
+        elif re.match(r"^(?:đường|phố|ngõ|hẻm|quốc\s*lộ|tỉnh\s*lộ|ql\.?|tl\.?)\s+", low):
+            extracted_slots.setdefault("street", part)
+        else:
+            remaining.append(part)
+
+    # Check if the first remaining segment is "<số nhà> <tên đường>" (e.g. "123 Lê Lợi" or "Số 45/2 đường Nguyễn Huệ")
+    if remaining:
+        first = remaining[0]
+        m_num_street = re.match(
+            r"^(?:số(?:\s*nhà)?\s*)?(\d+[a-zA-Z]?(?:/\d+[a-zA-Z]?)*)\s+(?:đường\s+|phố\s+)?(.+)$",
+            first,
+            flags=re.IGNORECASE,
+        )
+        if m_num_street and ("house_number" in slot_to_key or "street" in slot_to_key):
+            num_val = m_num_street.group(1).strip()
+            street_val = m_num_street.group(2).strip()
+            if "house_number" in slot_to_key and "house_number" not in extracted_slots:
+                extracted_slots["house_number"] = num_val
+            if "street" in slot_to_key and "street" not in extracted_slots and street_val:
+                extracted_slots["street"] = street_val
+            remaining = remaining[1:]
+        elif re.match(r"^(?:số(?:\s*nhà)?\s*)?\d+[a-zA-Z]?(?:/\d+[a-zA-Z]?)*$", first, flags=re.IGNORECASE):
+            if "house_number" in slot_to_key and "house_number" not in extracted_slots:
+                extracted_slots["house_number"] = re.sub(r"^số(?:\s*nhà)?\s*", "", first, flags=re.IGNORECASE).strip()
+                remaining = remaining[1:]
+
+    # If the last remaining part looks like a bare province name (e.g. "... huyện Long Hồ, Vĩnh Long")
+    if remaining and "province" in slot_to_key and "province" not in extracted_slots:
+        if any(k in extracted_slots for k in ("district", "ward", "hamlet")):
+            extracted_slots["province"] = remaining[-1]
+            remaining = remaining[:-1]
+
+    result: Dict[str, str] = {}
+    for slot, val in extracted_slots.items():
+        target_key = slot_to_key.get(slot)
+        if not target_key and slot in ("district", "province"):
+            target_key = slot_to_key.get("district_or_province")
+        if target_key and val:
+            result[target_key] = val.strip()
+    return result
+
+
+def finalize_composite_group_turn(
+    fields: Iterable[Dict[str, Any]],
+    composite_group_id: str,
+    collected_data: MutableMapping[str, Any],
+) -> List[str]:
+    """Auto-skip unmentioned optional sub-fields after a composite answer is extracted.
+
+    When a citizen answers a composite address prompt with e.g.
+    "Ấp Tân Bình, xã Tân Hạnh, huyện Long Hồ, tỉnh Vĩnh Long",
+    rural addresses have no house number or street name. Marking those optional
+    sub-fields as ``__SKIPPED__`` prevents tedious follow-up questions while
+    preserving any genuinely missing *required* sub-field so the agent can ask it.
+    """
+    members = [
+        f for f in order_fields(fields)
+        if not f.get("is_virtual") and str(f.get("composite_group_id") or "") == str(composite_group_id)
+    ]
+    if not members:
+        return []
+
+    has_any_real = any(is_real_value(collected_data.get(str(m.get("key") or ""))) for m in members)
+    if not has_any_real:
+        return []
+
+    auto_skipped: List[str] = []
+    for m in members:
+        key = str(m.get("key") or "")
+        if not key or is_real_value(collected_data.get(key)) or collected_data.get(key) == SKIPPED:
+            continue
+        name_low = str(m.get("name") or "").lower()
+        is_core_admin_unit = any(
+            adm in name_low for adm in ("tỉnh", "thành phố", "quận", "huyện", "thị xã", "xã", "phường", "thị trấn")
+        )
+        is_opt_address = (not is_core_admin_unit) and any(
+            marker in name_low for marker in _OPTIONAL_COMPOSITE_SUBFIELD_MARKERS
+        )
+        if not m.get("required") or is_opt_address:
+            collected_data[key] = SKIPPED
+            auto_skipped.append(key)
+    return auto_skipped
 
 
 def extract_multi_fields_deterministic(text: str, form_fields: List[Dict[str, Any]]) -> Dict[str, str]:

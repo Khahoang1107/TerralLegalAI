@@ -22,7 +22,20 @@ from backend.app.core.security import get_current_user
 from backend.app.models.user import User
 from backend.app.models.conversation import Conversation, Message
 from backend.app.models.form_schema import FormSchema
-from backend.app.core.form_flow import apply_flow_rules, apply_calculated_fields, get_missing_fields, order_fields, get_one_of_members, build_one_of_choice_question, is_valid_next_question, prepend_group_introduction
+from backend.app.core.form_flow import (
+    apply_flow_rules,
+    apply_calculated_fields,
+    get_missing_fields,
+    order_fields,
+    get_one_of_members,
+    build_one_of_choice_question,
+    is_valid_next_question,
+    prepend_group_introduction,
+    get_composite_group_members,
+    build_composite_group_question,
+    extract_composite_address_deterministic,
+    finalize_composite_group_turn,
+)
 import uuid
 
 router = APIRouter()
@@ -536,7 +549,7 @@ Yêu cầu:
                 collected_data.update(det_fields)
 
             # ── DETERMINISTIC SKIP DETECTION FOR LAST ASKED FIELD ────────────────
-            if last_asked_field and last_asked_field.get("key"):
+            if last_asked_field and last_asked_field.get("key") and not last_asked_field.get("composite_group_id"):
                 l_key = last_asked_field["key"]
                 l_field = next((f for f in (active_form.fields or []) if f.get("key") == l_key), None)
                 if l_field:
@@ -573,6 +586,7 @@ Yêu cầu:
                                 logger.info(f"Deterministic skip triggered for field {l_key} ({l_field.get('name')}): user said '{request.question}'")
                                 collected_data[l_key] = "__SKIPPED__"
 
+            asked_composite_groups = list(flow_state.get("asked_composite_groups", []))
             result = await agent.run_extraction(
                 form_name=active_form.name,
                 form_fields=active_form.fields,
@@ -583,6 +597,7 @@ Yêu cầu:
                 last_asked_field=last_asked_field,
                 invalid_fields=invalid_fields,
                 rag_pipeline=pipeline,
+                asked_composite_groups=asked_composite_groups,
             )
             
             # ── UPDATE collected_data + DATA QUALITY VALIDATION ────────────────
@@ -621,12 +636,27 @@ Yêu cầu:
             for det_k, det_v in det_fields.items():
                 collected_data[det_k] = det_v
 
+            # ── COMPOSITE GROUP POST-EXTRACTION (1 Big Input -> Sub-fields) ──────
+            if last_asked_field and last_asked_field.get("composite_group_id"):
+                comp_id = str(last_asked_field["composite_group_id"])
+                comp_members = get_composite_group_members(active_form.fields or [], last_asked_field.get("key") or "")
+                det_comp = extract_composite_address_deterministic(request.question, comp_members)
+                for ck, cv in det_comp.items():
+                    if ck in field_map and not collected_data.get(ck):
+                        norm_cv = normalize_field_value(field_map[ck], cv)
+                        if is_auto_fill_field(field_map[ck]) or quick_validate_value(field_map[ck], norm_cv):
+                            collected_data[ck] = norm_cv
+                auto_skipped_comp = finalize_composite_group_turn(active_form.fields or [], comp_id, collected_data)
+                if auto_skipped_comp:
+                    logger.info(f"Composite group '{comp_id}': auto-skipped optional sub-fields {auto_skipped_comp}")
+
             # Deterministic flow: applies/reopens dependent branches and settles
             # one-of groups.  The provenance lets a later parent answer reopen
             # only values skipped automatically, never a user's explicit skip.
             introduced_groups = flow_state.get("introduced_groups", [])
             flow_state = apply_flow_rules(active_form.fields or [], collected_data, flow_state)
             flow_state["introduced_groups"] = introduced_groups
+            flow_state["asked_composite_groups"] = asked_composite_groups
             apply_calculated_fields(active_form.fields or [], collected_data)
 
             # Kết hợp invalid_fields cũ (chưa được hỏi lại) với mới phát hiện
@@ -690,11 +720,16 @@ Yêu cầu:
                     from backend.app.rag.agent import FormExtractionResult
                     next_reply = result.assistant_reply
                     if next_field:
-                        members = get_one_of_members(personal_fields, next_field)
-                        if members and not next_field.get("depends_on"):
-                            next_reply = build_one_of_choice_question(members)
+                        comp_id = str(next_field.get("composite_group_id") or "")
+                        if comp_id and comp_id not in asked_composite_groups and next_field.get("key") not in invalid_fields:
+                            comp_members = [m for m in get_composite_group_members(personal_fields, next_field) if m.get("key") in missing_keys]
+                            next_reply = build_composite_group_question(comp_members, is_first=False)
                         else:
-                            next_reply = build_polished_question(next_field, is_first=False)
+                            members = get_one_of_members(personal_fields, next_field)
+                            if members and not next_field.get("depends_on"):
+                                next_reply = build_one_of_choice_question(members)
+                            else:
+                                next_reply = build_polished_question(next_field, is_first=False)
 
                     result = FormExtractionResult(
                         extracted_fields=result.extracted_fields,
@@ -716,8 +751,25 @@ Yêu cầu:
                     result.next_field_key in invalid_fields
                     or bool(last_asked_field and last_asked_field.get("key") == result.next_field_key)
                 )
+                asked_comp_id = str(asked_field.get("composite_group_id") or "")
+                is_new_composite_turn = bool(
+                    asked_comp_id
+                    and asked_comp_id not in asked_composite_groups
+                    and result.next_field_key not in invalid_fields
+                    and not is_digression_reply
+                )
+                comp_members_missing = (
+                    [m for m in get_composite_group_members(personal_fields, asked_field) if m.get("key") in missing_keys]
+                    if is_new_composite_turn
+                    else []
+                )
 
-                if not form_intro_shown:
+                if is_new_composite_turn and comp_members_missing:
+                    if not form_intro_shown:
+                        result.assistant_reply = f"Để bắt đầu, {build_composite_group_question(comp_members_missing, is_first=True)}"
+                    else:
+                        result.assistant_reply = build_composite_group_question(comp_members_missing, is_first=False)
+                elif not form_intro_shown:
                     members = get_one_of_members(personal_fields, asked_field)
                     if members and not asked_field.get("depends_on"):
                         result.assistant_reply = build_one_of_choice_question(members)
@@ -740,10 +792,35 @@ Yêu cầu:
                         f"\n\n{result.assistant_reply}"
                     )
                     form_intro_shown = True
-                new_last_asked = {
-                    "key": result.next_field_key,
-                    "name": result.next_field_name or result.next_field_key,
-                }
+
+                if is_new_composite_turn and comp_members_missing:
+                    asked_composite_groups.append(asked_comp_id)
+                    flow_state["asked_composite_groups"] = asked_composite_groups
+                    new_last_asked = {
+                        "key": result.next_field_key,
+                        "name": str(
+                            asked_field.get("composite_group_name")
+                            or asked_field.get("section_name")
+                            or result.next_field_name
+                            or result.next_field_key
+                        ),
+                        "composite_group_id": asked_comp_id,
+                        "composite_members": [
+                            {
+                                "key": m.get("key"),
+                                "name": get_friendly_name(m),
+                                "required": bool(m.get("required")),
+                            }
+                            for m in comp_members_missing
+                        ],
+                    }
+                elif is_digression_reply and last_asked_field and last_asked_field.get("composite_group_id"):
+                    new_last_asked = last_asked_field
+                else:
+                    new_last_asked = {
+                        "key": result.next_field_key,
+                        "name": result.next_field_name or result.next_field_key,
+                    }
 
             flow_state["form_intro_shown"] = form_intro_shown
             # save state — bao gồm invalid_fields để lượt sau biết trường nào cần hỏi lại
