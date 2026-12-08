@@ -5391,6 +5391,30 @@ function FormsView() {
                                           onChange={e => {
                                             const mode = e.target.value as "always" | "yes_no" | "one_of" | "composite";
                                             setEditSections(prev => prev.map(s => s.id === section.id ? { ...s, mode } : s));
+                                            setEditFields(prev => prev.map(f => {
+                                              const belongsToSec =
+                                                f.composite_group_id === section.id ||
+                                                f.section_id === section.id ||
+                                                f.condition_group_id === section.id ||
+                                                f.alternative_group_id === section.id;
+                                              if (!belongsToSec) return f;
+                                              const next = { ...f };
+                                              delete next.section_id; delete next.section_name; delete next.question_group;
+                                              delete next.composite_group_id; delete next.composite_group_name; delete next.composite_question;
+                                              delete next.condition_group_id; delete next.condition_group_name; delete next.condition_behavior;
+                                              delete next.alternative_group_id; delete next.alternative_group_name; delete next.alternative_branch_name;
+                                              if (typeof next.depends_on === "object" && String(next.depends_on?.field || "").startsWith("section_condition_")) next.depends_on = null;
+                                              if (mode === "always") {
+                                                return { ...next, section_id: section.id, section_name: section.name, question_group: section.question };
+                                              }
+                                              if (mode === "composite") {
+                                                return { ...next, section_id: section.id, section_name: section.name, composite_group_id: section.id, composite_group_name: section.name, composite_question: section.question };
+                                              }
+                                              if (mode === "yes_no") {
+                                                return { ...next, section_id: section.id, section_name: section.name, condition_group_id: section.id, condition_group_name: section.name, condition_behavior: "yes", depends_on: { field: `section_condition_${section.id}`, value: true } };
+                                              }
+                                              return { ...next, alternative_group_id: section.id, alternative_group_name: section.name, depends_on: { field: `section_condition_${section.id}`, value: next.name } };
+                                            }));
                                           }}
                                           style={{ padding: "6px 8px", border: "1px solid #cbd5e1", borderRadius: 5, fontSize: "0.78rem", background: "#fff" }}
                                         >
@@ -5599,7 +5623,7 @@ function FormsView() {
 
                                     {/* Field Assignment Checklist */}
                                     {!(section.mode === "one_of" && section.oneOfStyle === "branches") && (
-                                      <details>
+                                      <details open={memberKeys.length === 0}>
                                         <summary style={{ cursor: "pointer", color: "#4f46e5", fontWeight: 600, padding: "4px 0", fontSize: "0.75rem" }}>
                                           {section.mode === "yes_no" ? "Gán trường vào nhánh Có / Không / Luôn hỏi ▾" : `Gán các trường vào nhóm (${memberKeys.length} trường đã chọn) ▾`}
                                         </summary>

@@ -44,7 +44,7 @@ def _validate_logic_groups(fields: List[Dict[str, Any]]) -> None:
         if group:
             groups.setdefault(str(group), []).append(field)
     for members in groups.values():
-        if len(members) < 2 or any(field.get("type") == "boolean" for field in members):
+        if len(members) < 2 or any(field.get("type") in ("boolean", "checkbox") for field in members):
             raise HTTPException(status_code=422, detail="Nhóm chọn một cần ít nhất hai trường thông tin, không dùng ô tick.")
 
 class FormSchemaCreate(BaseModel):
@@ -71,6 +71,9 @@ class FormVisualField(BaseModel):
     options: List[str] = []
     section_name: str | None = None
     question_group: str | None = None
+    composite_group_id: str | None = None
+    composite_group_name: str | None = None
+    composite_question: str | None = None
     group_depends_on: Any | None = None
     depends_on: Any | None = None
     require_one_of_group: str | None = None
@@ -252,7 +255,7 @@ def _cleanup_export_file(path: str) -> None:
 def prepare_render_payload(form: FormSchema, payload_dict: dict) -> dict:
     """Chuẩn hóa giá trị boolean và tách chuỗi cho digit_group."""
     print("DEBUG PAYLOAD_DICT:", payload_dict)
-    TRUE_VALUES = {"có", "co", "yes", "true", "1", "x", "☑"}
+    TRUE_VALUES = {"có", "co", "yes", "true", "1", "x", "☑", "rồi", "đúng"}
     
     field_types = {}
     if form and isinstance(form.fields, list):
@@ -556,6 +559,20 @@ def _collect_boolean_control_values(form: FormSchema, payload: dict) -> list[boo
         value = payload.get(field.get("key"))
         if value is None:
             value = payload.get(field.get("name"))
+        if value is None:
+            derived = field.get("derived_from")
+            if isinstance(derived, dict) and derived.get("field"):
+                parent_val = payload.get(derived["field"])
+                if parent_val not in (None, "", "__SKIPPED__"):
+                    parent_true = (
+                        parent_val.strip().casefold() in true_values
+                        if isinstance(parent_val, str)
+                        else bool(parent_val)
+                    )
+                    expected_bool = derived.get("value", True)
+                    value = (parent_true == bool(expected_bool)) if isinstance(expected_bool, bool) else (
+                        str(parent_val).strip().casefold() == str(expected_bool).strip().casefold()
+                    )
         if value is None:
             value = False
         is_true = False
@@ -1813,6 +1830,9 @@ async def create_visual_form(
             "is_virtual": f.is_virtual,
             "options": f.options,
             "question_group": f.question_group,
+            "composite_group_id": getattr(f, "composite_group_id", None),
+            "composite_group_name": getattr(f, "composite_group_name", None),
+            "composite_question": getattr(f, "composite_question", None),
             "group_depends_on": f.group_depends_on,
             "depends_on": getattr(f, "depends_on", None),
             "require_one_of_group": getattr(f, "require_one_of_group", None),

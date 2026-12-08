@@ -130,6 +130,7 @@ export default function FormReviewModal({ formId, initialData, onClose }: FormRe
       return ordA - ordB;
     });
     return fields.filter((field: any) => {
+      if (field.is_virtual || String(field.key || "").startsWith("section_condition_")) return false;
       if (field.type !== "digit_group") return true;
       const groupKey = field.group_key || field.name || field.key;
       if (groups.has(groupKey)) return false;
@@ -199,8 +200,8 @@ export default function FormReviewModal({ formId, initialData, onClose }: FormRe
                 const val = getFieldValue(field);
                 const labelText = (field.name && field.name.includes('_') && field.description && !field.description.startsWith('Nhập')) ? field.description : (field.name || field.key);
                 
-                if (field.type === 'boolean') {
-                  const isChecked = ['true', 'có', 'x', '☑', 'rồi', 'đúng', '1'].includes(String(val ?? '').toLowerCase().trim());
+                if (field.type === 'boolean' || field.type === 'checkbox') {
+                  const isChecked = ['true', 'có', 'co', 'yes', 'x', '☑', 'rồi', 'đúng', '1'].includes(String(val ?? '').toLowerCase().trim());
                   return (
                     <label key={idx} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: "0.875rem", cursor: 'pointer', userSelect: 'none', position: 'relative', zIndex: 10 }}>
                       <input

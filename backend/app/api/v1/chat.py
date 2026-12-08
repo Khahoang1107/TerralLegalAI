@@ -35,6 +35,7 @@ from backend.app.core.form_flow import (
     build_composite_group_question,
     extract_composite_address_deterministic,
     finalize_composite_group_turn,
+    is_real_value,
 )
 import uuid
 
@@ -642,13 +643,20 @@ Yêu cầu:
                 comp_members = get_composite_group_members(active_form.fields or [], last_asked_field.get("key") or "")
                 det_comp = extract_composite_address_deterministic(request.question, comp_members)
                 for ck, cv in det_comp.items():
-                    if ck in field_map and not collected_data.get(ck):
+                    if ck in field_map and not is_real_value(collected_data.get(ck)):
                         norm_cv = normalize_field_value(field_map[ck], cv)
                         if is_auto_fill_field(field_map[ck]) or quick_validate_value(field_map[ck], norm_cv):
                             collected_data[ck] = norm_cv
-                auto_skipped_comp = finalize_composite_group_turn(active_form.fields or [], comp_id, collected_data)
-                if auto_skipped_comp:
-                    logger.info(f"Composite group '{comp_id}': auto-skipped optional sub-fields {auto_skipped_comp}")
+                has_any_comp_val = any(
+                    is_real_value(collected_data.get(str(m.get("key") or "")))
+                    for m in comp_members
+                )
+                if has_any_comp_val:
+                    if comp_id not in asked_composite_groups:
+                        asked_composite_groups.append(comp_id)
+                    auto_skipped_comp = finalize_composite_group_turn(active_form.fields or [], comp_id, collected_data)
+                    if auto_skipped_comp:
+                        logger.info(f"Composite group '{comp_id}': auto-skipped optional sub-fields {auto_skipped_comp}")
 
             # Deterministic flow: applies/reopens dependent branches and settles
             # one-of groups.  The provenance lets a later parent answer reopen
@@ -794,8 +802,6 @@ Yêu cầu:
                     form_intro_shown = True
 
                 if is_new_composite_turn and comp_members_missing:
-                    asked_composite_groups.append(asked_comp_id)
-                    flow_state["asked_composite_groups"] = asked_composite_groups
                     new_last_asked = {
                         "key": result.next_field_key,
                         "name": str(

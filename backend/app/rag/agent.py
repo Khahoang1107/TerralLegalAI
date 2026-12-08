@@ -152,8 +152,8 @@ def quick_validate_value(field: Dict[str, Any], value: str) -> bool:
         if _DOC_KEYWORDS.search(value):
             return False
 
-    # Trường kiểu boolean: chỉ chấp nhận các giá trị có/không tương đương
-    if field_type == "boolean":
+    # Trường kiểu boolean / checkbox: chỉ chấp nhận các giá trị có/không tương đương
+    if field_type in ("boolean", "checkbox"):
         normalized = value.lower().strip()
         BOOL_OK = {
             "có", "co", "yes", "true", "1", "x", "☑", "đúng", "rồi", "được",
@@ -190,7 +190,7 @@ def normalize_field_value(field: Dict[str, Any], value: str) -> str:
 
     field_type = field.get("type", "string")
 
-    if field_type == "boolean":
+    if field_type in ("boolean", "checkbox"):
         v = value.lower().strip()
         TRUE_SET = {"có", "co", "yes", "true", "1", "x", "☑", "đúng", "rồi", "được", "đồng ý", "ok"}
         FALSE_SET = {"không", "khong", "no", "false", "0", "☐", "sai", "chưa", "ko", "chưa có", "khong co"}
