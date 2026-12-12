@@ -272,6 +272,11 @@ def _is_checkbox_field(field: Dict[str, Any]) -> bool:
     zones = field.get("visual_zones") or []
     if zones and all(
         isinstance(z, dict)
+        and str(z.get("field_type") or "").lower() != "text"
+        and (
+            str(z.get("field_type") or "").lower() in ("checkbox", "boolean")
+            or int(z.get("idx") or 0) > 10**11
+        )
         and 0 < float(z.get("width") or 0) <= 26
         and 0 < float(z.get("height") or 0) <= 26
         and abs(float(z.get("width") or 0) - float(z.get("height") or 0)) <= 8

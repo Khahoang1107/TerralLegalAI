@@ -207,6 +207,8 @@ export default function FormReviewModal({ formId, initialData, onClose }: FormRe
                   field.visual_zones.every(
                     (z: any) =>
                       z &&
+                      String(z.field_type || '').toLowerCase() !== 'text' &&
+                      (['checkbox', 'boolean'].includes(String(z.field_type || '').toLowerCase()) || Number(z.idx || 0) > 1e11) &&
                       Number(z.width) > 0 &&
                       Number(z.width) <= 26 &&
                       Number(z.height) > 0 &&
