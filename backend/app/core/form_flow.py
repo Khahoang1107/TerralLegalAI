@@ -694,28 +694,70 @@ def finalize_composite_group_turn(
     return auto_skipped
 
 
+def _find_semantic_field_key(
+    form_fields: List[Dict[str, Any]],
+    include_any: Tuple[str, ...],
+    exclude_any: Tuple[str, ...] = (),
+    *,
+    skip_composite: bool = False,
+) -> str | None:
+    """Resolve a physical field key by semantic name rather than hardcoded key IDs."""
+    for f in order_fields(form_fields):
+        if not isinstance(f, dict) or f.get("is_virtual"):
+            continue
+        if skip_composite and f.get("composite_group_id"):
+            continue
+        key = str(f.get("key") or "")
+        if not key:
+            continue
+        label = f"{f.get('name') or ''} {f.get('description') or ''}".lower()
+        if exclude_any and any(ex in label for ex in exclude_any):
+            continue
+        if any(inc in label for inc in include_any):
+            return key
+    return None
+
+
 def extract_multi_fields_deterministic(text: str, form_fields: List[Dict[str, Any]]) -> Dict[str, str]:
-    """Deterministic multi-field extraction for form fields when user provides batch declarations."""
+    """Deterministic multi-field extraction when user provides batch declarations.
+
+    Matches target fields semantically by name/description so fields from one
+    template (e.g. Mẫu 18) can never overwrite unrelated keys on another form.
+    """
     if not text or not form_fields:
         return {}
-    
-    extracted: Dict[str, str] = {}
-    field_keys = {f.get("key"): f for f in form_fields}
 
-    # 1. Nơi tiếp nhận (field_9003)
-    if "field_9003" in field_keys:
+    extracted: Dict[str, str] = {}
+
+    # 1. Nơi tiếp nhận / Kính gửi
+    k_recipient = _find_semantic_field_key(
+        form_fields,
+        ("nơi tiếp nhận", "kính gửi", "cơ quan tiếp nhận"),
+        ("đại lý",),
+    )
+    if k_recipient:
         m = re.search(r"(?:nơi\s*tiếp\s*nhận(?:\s*là)?|kính\s*gửi)\s*[:=]?\s*([^;,\.]+)", text, re.IGNORECASE)
         if m:
-            extracted["field_9003"] = m.group(1).strip(" .;,")
-            
-    # 2. Họ và tên (field_9004)
-    if "field_9004" in field_keys:
+            extracted[k_recipient] = m.group(1).strip(" .;,")
+
+    # 2. Họ và tên (người nộp thuế / người sử dụng đất chính, tránh đại lý / đồng sở hữu 2)
+    k_name = _find_semantic_field_key(
+        form_fields,
+        ("họ và tên", "họ tên", "tên người sử dụng", "tên người nộp thuế"),
+        ("đại lý", "người sử dụng đất 2", "đồng sở hữu", "vợ", "chồng"),
+    )
+    if k_name:
         m = re.search(r"(?:tôi\s*tên(?:\s*là)?|họ\s*và\s*tên(?:\s*là)?|tên\s*tôi\s*là)\s*[:=]?\s*([^;,\.]+)", text, re.IGNORECASE)
         if m:
-            extracted["field_9004"] = m.group(1).strip(" .;,")
-            
-    # 3. Giấy tờ nhân thân (field_9005) — bắt buộc đúng 12 chữ số CCCD
-    if "field_9005" in field_keys:
+            extracted[k_name] = m.group(1).strip(" .;,")
+
+    # 3. Giấy tờ nhân thân / CCCD — bắt buộc đúng 12 chữ số CCCD
+    k_cccd = _find_semantic_field_key(
+        form_fields,
+        ("giấy tờ nhân thân", "cccd", "căn cước", "cmnd", "số định danh"),
+        ("ngày cấp", "nơi cấp", "cơ quan cấp", "đại lý", "2"),
+    )
+    if k_cccd:
         m_edit = re.search(r"sửa\s*lại\s*(?:giấy\s*tờ\s*nhân\s*thân\s*(?:thành)?)\s*[:=]?\s*([^;\.]+)", text, re.IGNORECASE)
         raw_cccd = None
         if m_edit and any(kw in m_edit.group(1).lower() for kw in ("căn cước", "cccd", "cmnd")):
@@ -738,56 +780,76 @@ def extract_multi_fields_deterministic(text: str, form_fields: List[Dict[str, An
             )
             cleaned_cccd = re.sub(r"[\s.\-]", "", cleaned_cccd)
             if re.fullmatch(r"\d{12}", cleaned_cccd):
-                extracted["field_9005"] = cleaned_cccd
-            
-    # 4. Địa chỉ (field_9006)
-    if "field_9006" in field_keys:
+                extracted[k_cccd] = cleaned_cccd
+
+    # 4. Địa chỉ đơn (chỉ match trường địa chỉ tổng, không ghi đè vào ô con hoặc đại lý)
+    k_addr = _find_semantic_field_key(
+        form_fields,
+        ("địa chỉ",),
+        ("đại lý", "thửa đất", "số nhà", "đường", "tổ", "thôn", "phường", "xã", "quận", "huyện", "tỉnh", "email", "thư điện tử"),
+        skip_composite=True,
+    )
+    if k_addr:
         m = re.search(r"(?:địa\s*chỉ(?:\s*là)?)\s*[:=]?\s*([^;]+?)(?=[;]|(?:\s+điện\s*thoại|\s+sđt|$))", text, re.IGNORECASE)
         if m:
-            extracted["field_9006"] = m.group(1).strip(" .;,")
-            
-    # 5. Điện thoại (field_9007)
-    if "field_9007" in field_keys:
+            extracted[k_addr] = m.group(1).strip(" .;,")
+
+    # 5. Điện thoại
+    k_phone = _find_semantic_field_key(
+        form_fields,
+        ("điện thoại", "sđt", "phone"),
+        ("đại lý",),
+    )
+    if k_phone:
         if re.search(r"(?:không\s*có\s*(?:số\s*)?điện\s*thoại|bỏ\s*qua\s*(?:trường\s*)?(?:số\s*)?điện\s*thoại)", text, re.IGNORECASE):
-            extracted["field_9007"] = SKIPPED
+            extracted[k_phone] = SKIPPED
         else:
             m = re.search(r"(?:số\s*điện\s*thoại(?:\s*đúng)?(?:\s*là)?|điện\s*thoại(?:\s*là)?|sđt(?:\s*là)?)\s*[:=]?\s*([0-9\s\.\-\+]{9,15})", text, re.IGNORECASE)
             if m:
                 clean_phone = re.sub(r"[^\d\+]", "", m.group(1))
-                extracted["field_9007"] = clean_phone
+                extracted[k_phone] = clean_phone
 
-    # 6. Email (field_9008)
-    if "field_9008" in field_keys:
+    # 6. Email / Hộp thư điện tử
+    k_email = _find_semantic_field_key(
+        form_fields,
+        ("email", "hộp thư", "thư điện tử"),
+        ("đại lý",),
+    )
+    if k_email:
         if re.search(r"(?:không\s*có\s*email|bỏ\s*qua\s*(?:trường\s*)?email|không\s*có\s*hộp\s*thư)", text, re.IGNORECASE):
-            extracted["field_9008"] = SKIPPED
+            extracted[k_email] = SKIPPED
         else:
             m = re.search(r"(?:email(?:\s*là)?|hộp\s*thư(?:\s*điện\s*tử)?(?:\s*là)?)\s*[:=]?\s*([^\s;,]+@[^\s;,]+)", text, re.IGNORECASE)
             if m:
-                extracted["field_9008"] = m.group(1).strip(" .;,")
-                
-    # 7. Nội dung biến động (field_9021)
-    if "field_9021" in field_keys:
+                extracted[k_email] = m.group(1).strip(" .;,")
+
+    # 7. Nội dung biến động
+    k_change = _find_semantic_field_key(form_fields, ("nội dung biến động",))
+    if k_change:
         m = re.search(r"(?:nội\s*dung\s*biến\s*động(?:\s*là)?)\s*[:=]?\s*([^;]+?)(?=[;]|$)", text, re.IGNORECASE)
         if m:
-            extracted["field_9021"] = m.group(1).strip(" .;,")
-            
-    # 8. Giấy tờ liên quan thứ hai (field_9009)
-    if "field_9009" in field_keys:
+            extracted[k_change] = m.group(1).strip(" .;,")
+
+    # 8. Giấy tờ liên quan thứ hai
+    k_doc2 = _find_semantic_field_key(form_fields, ("giấy tờ liên quan 2", "giấy tờ liên quan thứ hai", "giấy tờ thứ 2", "giấy tờ thứ hai"))
+    if k_doc2:
         m = re.search(r"(?:giấy\s*tờ(?:\s*liên\s*quan)?\s*thứ\s*hai(?:\s*là)?)\s*[:=]?\s*([^;]+?)(?=[;]|$)", text, re.IGNORECASE)
         if m:
-            extracted["field_9009"] = m.group(1).strip(" .;,")
-            
-    # 9. Giấy tờ liên quan thứ ba (field_9010)
-    if "field_9010" in field_keys:
+            extracted[k_doc2] = m.group(1).strip(" .;,")
+
+    # 9. Giấy tờ liên quan thứ ba
+    k_doc3 = _find_semantic_field_key(form_fields, ("giấy tờ liên quan 3", "giấy tờ liên quan thứ ba", "giấy tờ thứ 3", "giấy tờ thứ ba"))
+    if k_doc3:
         m = re.search(r"(?:giấy\s*tờ(?:\s*liên\s*quan)?\s*thứ\s*ba(?:\s*là)?)\s*[:=]?\s*([^;]+?)(?=[;]|$)", text, re.IGNORECASE)
         if m:
-            extracted["field_9010"] = m.group(1).strip(" .;,")
-            
-    # 10. Nơi viết đơn (field_9020)
-    if "field_9020" in field_keys:
+            extracted[k_doc3] = m.group(1).strip(" .;,")
+
+    # 10. Nơi viết đơn
+    k_place = _find_semantic_field_key(form_fields, ("nơi viết đơn", "tỉnh (nơi viết)"))
+    if k_place:
         m = re.search(r"(?:nơi\s*viết\s*đơn(?:\s*là)?)\s*[:=]?\s*([^;\.]+)", text, re.IGNORECASE)
         if m:
-            extracted["field_9020"] = m.group(1).strip(" .;,")
-            
+            extracted[k_place] = m.group(1).strip(" .;,")
+
     return extracted
 

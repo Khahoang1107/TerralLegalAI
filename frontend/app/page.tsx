@@ -3955,13 +3955,18 @@ function FormsView() {
         const members = sec.mode === "one_of" && sec.oneOfStyle === "branches"
           ? physicalFields.filter(f => sec.branches.some(b => b.fieldIds.includes(f.key)))
           : physicalFields.filter(f => (sec.mode === "one_of" ? f.alternative_group_id : f.section_id) === sec.id);
+        const anchorKeys = new Set<string>(members.map(m => m.key));
+        if (sec.mode === "yes_no" && sec.pdfBehavior === "checkboxes") {
+          if (sec.tickYesField) anchorKeys.add(sec.tickYesField);
+          if (sec.tickNoField) anchorKeys.add(sec.tickNoField);
+        }
         const options = sec.mode === "one_of" && sec.oneOfStyle === "branches"
           ? sec.branches.map(b => b.name.trim())
           : members.map(f => f.name.trim());
         const genQuestion = sec.mode === "yes_no"
           ? `Bạn có ${sec.name.trim()} không?`
           : `Bạn cần khai báo một trong các thông tin sau: ${options.join(", ").replace(/, ([^,]*)$/, " hoặc $1")}. Bạn muốn cung cấp thông tin nào?`;
-        const firstMemberIdx = physicalFields.findIndex(f => members.some(m => m.key === f.key));
+        const firstMemberIdx = physicalFields.findIndex(f => anchorKeys.has(f.key));
         const condOrder = firstMemberIdx >= 0 ? (firstMemberIdx + 1) * 100 - 10 : 9999;
         return {
           key: `section_condition_${sec.id}`,
@@ -5714,11 +5719,16 @@ function FormsView() {
                             const handledConditionSecIds = new Set<string>();
                             const handledResultTickKeys = new Set(editSections.flatMap(sec => [sec.tickYesField, sec.tickNoField]).filter(Boolean));
 
-                            // Pre-calculate condition anchors (right before their earliest member field)
+                            // Pre-calculate condition anchors (right before their earliest member or tickbox field)
                             const conditionAnchorMap = new Map<number, FormSection[]>();
                             editSections.filter(s => s.mode === "yes_no" || s.mode === "one_of").forEach(sec => {
                               const members = sectionMembers(sec);
-                              const firstIdx = physicalFields.findIndex(f => members.some(m => m.key === f.key));
+                              const anchorKeys = new Set<string>(members.map(m => m.key));
+                              if (sec.mode === "yes_no" && sec.pdfBehavior === "checkboxes") {
+                                if (sec.tickYesField) anchorKeys.add(sec.tickYesField);
+                                if (sec.tickNoField) anchorKeys.add(sec.tickNoField);
+                              }
+                              const firstIdx = physicalFields.findIndex(f => anchorKeys.has(f.key));
                               const anchorIdx = firstIdx >= 0 ? firstIdx : physicalFields.length;
                               if (!conditionAnchorMap.has(anchorIdx)) conditionAnchorMap.set(anchorIdx, []);
                               conditionAnchorMap.get(anchorIdx)!.push(sec);

@@ -113,6 +113,90 @@ def _clean_cccd_value(value: str) -> str:
     return re.sub(r"[\s.\-]", "", stripped)
 
 
+_CHOICE_SYNONYMS = {
+    "cccd": "can cuoc cong dan cccd cmnd",
+    "cmnd": "chung minh nhan dan cmnd cccd",
+    "can cuoc": "can cuoc cong dan cccd",
+    "mst": "ma so thue mst",
+    "gcn": "giay chung nhan so do gcn",
+    "so do": "giay chung nhan so do gcn",
+    "sdt": "so dien thoai sdt",
+}
+
+
+def _resolve_choice_option(field: Dict[str, Any], value: str) -> Optional[str]:
+    """Match a natural user answer to a unique canonical option for choice fields."""
+    raw_options = [str(opt).strip() for opt in (field.get("options") or []) if str(opt).strip()]
+    if not raw_options or not value:
+        return None
+
+    val_cf = value.strip().casefold()
+    # 1. Exact casefold match
+    for opt in raw_options:
+        if opt.casefold() == val_cf:
+            return opt
+
+    val_plain = re.sub(r"\s+", " ", _normalize_no_diacritic(value).replace("đ", "d")).strip()
+    opt_plains = [
+        (opt, re.sub(r"\s+", " ", _normalize_no_diacritic(opt).replace("đ", "d")).strip())
+        for opt in raw_options
+    ]
+
+    # 2. Accent-insensitive exact match
+    for opt, opt_p in opt_plains:
+        if opt_p == val_plain:
+            return opt
+
+    # 3. Numeric choice ("1", "phương án 1", "chọn 2", "cách 1")
+    m_idx = re.fullmatch(r"(?:phuong\s*an|lua\s*chon|chon|cach|so|muc)?\s*(\d+)", val_plain)
+    if m_idx:
+        idx = int(m_idx.group(1))
+        if 1 <= idx <= len(raw_options):
+            return raw_options[idx - 1]
+
+    # 4. Unique substring / abbreviation / token-overlap match
+    # Strip parenthetical hints like "(trường hợp cá nhân chưa có MST)" from the
+    # primary option label so "MST" matches "Mã số thuế..." instead of CCCD!
+    expanded = val_plain
+    for abbr, expansion in _CHOICE_SYNONYMS.items():
+        if re.search(rf"\b{re.escape(abbr)}\b", val_plain):
+            expanded = f"{expanded} {expansion}"
+
+    stop_words = {
+        "toi", "dung", "chon", "la", "co", "khai", "bao", "cung", "cap",
+        "thong", "tin", "so", "loai", "phuong", "an", "cua", "va", "hoac",
+        "ca", "gi", "khong", "chua", "nguoi", "truong", "hop", "nhan",
+    }
+    val_tokens = {tok for tok in re.findall(r"[a-z0-9]+", expanded) if len(tok) >= 2 and tok not in stop_words}
+
+    opt_cores = [
+        (opt, re.sub(r"\s+", " ", re.sub(r"\([^)]*\)", " ", opt_p)).strip() or opt_p)
+        for opt, opt_p in opt_plains
+    ]
+
+    # Check direct substring containment on primary (non-parenthetical) label first
+    sub_matches = [
+        opt for opt, opt_core in opt_cores
+        if (len(val_plain) >= 2 and (val_plain in opt_core or opt_core in val_plain))
+    ]
+    if len(sub_matches) == 1:
+        return sub_matches[0]
+
+    if val_tokens:
+        scored = []
+        for opt, opt_core in opt_cores:
+            opt_tokens = {tok for tok in re.findall(r"[a-z0-9]+", opt_core) if len(tok) >= 2 and tok not in stop_words}
+            overlap = len(val_tokens & opt_tokens)
+            if overlap > 0:
+                scored.append((overlap, opt))
+        if scored:
+            scored.sort(key=lambda item: item[0], reverse=True)
+            if len(scored) == 1 or scored[0][0] > scored[1][0]:
+                return scored[0][1]
+
+    return None
+
+
 def quick_validate_value(field: Dict[str, Any], value: str) -> bool:
     """
     Kiểm tra nhanh xem `value` có phù hợp với loại trường `field` không.
@@ -136,9 +220,9 @@ def quick_validate_value(field: Dict[str, Any], value: str) -> bool:
         if not _CCCD_RE.match(cleaned):
             return False
 
-    # Trường "số điện thoại": phải là dãy số đúng định dạng
+    # Trường "số điện thoại": phải là dãy số đúng định dạng (cho phép dấu chấm/gạch/khoảng trắng)
     if "điện thoại" in name or "phone" in name:
-        cleaned = value.replace(" ", "").replace("-", "")
+        cleaned = re.sub(r"[\s.\-]", "", value)
         if not _PHONE_RE.match(cleaned):
             return False
 
@@ -169,8 +253,8 @@ def quick_validate_value(field: Dict[str, Any], value: str) -> bool:
             return False
 
     if field_type == "choice":
-        options = [str(option).strip().casefold() for option in field.get("options", [])]
-        if options and value.strip().casefold() not in options:
+        options = [str(option).strip() for option in field.get("options", []) if str(option).strip()]
+        if options and _resolve_choice_option(field, value) is None:
             return False
 
     return True
@@ -181,7 +265,9 @@ def normalize_field_value(field: Dict[str, Any], value: str) -> str:
     """
     Chuẩn hóa giá trị trước khi lưu vào collected_data:
     - Boolean: chuyển về 'có' hoặc 'không'
+    - Choice: chuẩn hóa về đúng tên option cấu hình khi khớp duy nhất
     - Digit_group: giữ lại chỉ chữ số
+    - SĐT: xóa khoảng trắng, dấu chấm, dấu gạch ngang
     - Tên người: xóa khoảng trắng thừa và chuẩn hóa viết hoa từng từ
     - String khác: giữ nguyên
     """
@@ -189,6 +275,12 @@ def normalize_field_value(field: Dict[str, Any], value: str) -> str:
         return value
 
     field_type = field.get("type", "string")
+
+    if field_type == "choice":
+        resolved = _resolve_choice_option(field, value)
+        if resolved:
+            return resolved
+        return value
 
     if field_type in ("boolean", "checkbox"):
         v = value.lower().strip()
@@ -206,7 +298,14 @@ def normalize_field_value(field: Dict[str, Any], value: str) -> str:
         digits_only = re.sub(r"[^0-9]", "", value)
         return digits_only if digits_only else value
 
-    if _is_cccd_field(str(field.get("name") or "")):
+    name_lower = str(field.get("name") or "").lower()
+    if "điện thoại" in name_lower or "phone" in name_lower:
+        cleaned_phone = re.sub(r"[\s.\-]", "", value)
+        if _PHONE_RE.match(cleaned_phone):
+            return cleaned_phone
+        return value
+
+    if _is_cccd_field(name_lower):
         cleaned_cccd = _clean_cccd_value(value)
         if _CCCD_RE.match(cleaned_cccd):
             return cleaned_cccd
@@ -577,7 +676,7 @@ Sau khi tổng hợp tất cả dữ liệu (bao gồm collected_data cũ + các
 - Trường kiểu "boolean", "checkbox", hoặc các trường mang tính xác nhận/tình trạng (như "Thửa duy nhất", "Đất duy nhất", "Đã có giấy chứng nhận", "Đồng sở hữu", "Miễn giảm", "Kê khai lần đầu"): TUYỆT ĐỐI KHÔNG HỎI "... LÀ GÌ Ạ?". Bắt buộc phải hỏi dạng Có / Không (Ví dụ: "Đây có phải là thửa đất duy nhất của bạn không ạ? (Có / Không)", "Thửa đất của bạn đã có Giấy chứng nhận (Sổ đỏ) chưa ạ? (Có / Không)"). Khi nhận "có/yes/đúng/rồi/phải/duy nhất" → lưu "có"; nhận "không/no/chưa/không phải/nhiều thửa" → lưu "không".
 - Trường "Tùy chọn": Nếu người dùng nói "không có", "bỏ qua", "chưa biết", "không biết", "chưa rõ", "không rõ", "để trống", "chưa có", "ko", "ko có", "không" → BẠN PHẢI LẬP TỨC LƯU "__SKIPPED__" VÀ HỎI TRƯỜNG TIẾP THEO! TUYỆT ĐỐI KHÔNG ĐƯỢC HỎI LẠI HOẶC GIẢI THÍCH DÀI DÒNG!
 - Trường "Bắt buộc" mà người dùng nói "không có" → lưu "" (rỗng), giải thích đây là bắt buộc, và BẮT BUỘC YÊU CẦU họ cung cấp lại. TUY NHIÊN, CÓ 2 NGOẠI LỆ ĐƯỢC PHÉP LƯU "__SKIPPED__": (1) Nếu trường có ghi chú "Bắt buộc chọn 1 trong nhóm...", bạn PHẢI lưu "__SKIPPED__" để hệ thống chuyển sang hỏi trường thay thế cùng nhóm. (2) Nếu trường là các thành phần phụ của địa chỉ (như "Số nhà", "Đường/phố", "Tổ/thôn", "Ngõ/hẻm", "Tòa nhà") và người dùng khẳng định "không có", BẠN PHẢI lưu "__SKIPPED__" và đi tiếp.
-- GỘP HỎI ĐỊA CHỈ: Nếu các trường tiếp theo cần hỏi là một chuỗi các thành phần địa chỉ (Số nhà, Đường, Tổ, Phường, Quận, Tỉnh), BẠN KHÔNG ĐƯỢC HỎI LẮT NHẮT TỪNG TRƯỜNG. Hãy hỏi gộp: "Bạn vui lòng cung cấp địa chỉ đầy đủ (số nhà, đường, tổ/thôn, phường/xã, quận/huyện, tỉnh/thành) của [Tên người/Nơi chốn] nhé." Khi người dùng trả lời 1 địa chỉ dài, hãy TỰ ĐỘNG BÓC TÁCH và gán TẤT CẢ các thành phần đó vào các key tương ứng trong `extracted_fields` cùng 1 lượt.
+- GỘP HỎI & TỰ BÓC TÁCH: CHỈ hỏi gộp nhiều trường con khi mục cần hỏi được gắn nhãn `[NHÓM HỎI GỘP & TỰ BÓC TÁCH]` (khi đó hỏi 1 câu gộp duy nhất và bóc tách đồng thời vào tất cả các trường con tương ứng trong `extracted_fields`). Nếu trường KHÔNG thuộc `[NHÓM HỎI GỘP & TỰ BÓC TÁCH]`, hãy tuân thủ nghiêm quy tắc hỏi đúng 1 trường mỗi lượt theo thứ tự; nhưng nếu người dùng chủ động gõ nhiều thông tin trong 1 câu, vẫn trích xuất đầy đủ các trường họ đã cung cấp.
 - PHÂN BIỆT RÕ NGỮ CẢNH CÁC TRƯỜNG TRÙNG TÊN (Địa chỉ người nộp thuế vs Địa chỉ thửa đất): Nếu đang hỏi thông tin thửa đất (như Số nhà, Đường/phố, Phường/xã của Thửa đất), PHẢI nói rõ là "của thửa đất" hoặc "Địa chỉ thửa đất" để người dùng không nhầm là bạn đang hỏi lại địa chỉ cư trú của họ.
 - Khi hỏi thông tin về CON NGƯỜI (ví dụ: tên người sử dụng đất, người chuyển nhượng, v.v.), TUYỆT ĐỐI KHÔNG DÙNG "là gì". Hãy dùng "là ai" hoặc "vui lòng cho biết họ và tên của...".
 - ĐỊNH DẠNG NGÀY THÁNG: Nếu trường đang hỏi liên quan đến ngày, tháng, năm (ví dụ: Ngày sinh, Ngày cấp, Ngày hợp đồng, ...), hãy LUÔN LUÔN tự động chuyển đổi câu trả lời của người dùng về đúng định dạng chuẩn `DD/MM/YYYY` (Ví dụ: "ngày 22 tháng 12 năm 1999" -> "22/12/1999") trước khi gán vào `extracted_fields`.

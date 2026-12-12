@@ -158,13 +158,21 @@ def resolve_active_conversation_mode(saved_mode: str, explicit_mode: ChatMode) -
 
 # ─── Digression detection (khi đang trong form) ───────────────────────────────
 
-# Từ khóa pháp lý — nếu có trong câu → khả năng cao là ASK_LEGAL
+# Cụm từ hỏi/tra cứu pháp lý rõ ràng (luôn mang tính hỏi/tư vấn)
+_LEGAL_QUESTION_PHRASES = re.compile(
+    r"\b(cần\s*giấy\s*tờ|cần\s*chuẩn\s*bị|hồ\s*sơ\s*gồm|nộp\s*ở\s*đâu|"
+    r"gửi\s*ở\s*đâu|nộp\s*tại\s*đâu|tại\s*sao|vì\s*sao|"
+    r"giải\s*thích|cho\s*tôi\s*biết\s*về|tư\s*vấn|có\s*được\s*không|được\s*không|"
+    r"mất\s*bao\s*lâu|bao\s*lâu|quy\s*trình\s+như|thủ\s*tục\s+gồm|thủ\s*tục\s+như)\b",
+    re.IGNORECASE | re.UNICODE,
+)
+
+# Danh từ pháp lý trung tính (hay xuất hiện trong câu trả lời form thật như
+# "thay đổi mục đích sử dụng đất", "miễn giảm theo quy định"): chỉ kích hoạt
+# ASK_LEGAL khi đi kèm dấu hỏi hoặc cụm nghi vấn/yêu cầu giải thích.
 _LEGAL_KEYWORDS = re.compile(
     r"\b(quy\s*định|quy\s*trình|thủ\s*tục|điều\s*khoản|luật|nghị\s*định|thông\s*tư|"
-    r"hạn\s*mức|lệ\s*phí|phí|thời\s*hạn|bao\s*lâu|mất\s*bao\s*lâu|"
-    r"cần\s*giấy\s*tờ|cần\s*chuẩn\s*bị|hồ\s*sơ\s*gồm|nộp\s*ở\s*đâu|"
-    r"gửi\s*ở\s*đâu|nộp\s*tại\s*đâu|tại\s*sao|vì\s*sao|mục\s*đích|"
-    r"giải\s*thích|cho\s*tôi\s*biết\s*về|tư\s*vấn|được\s*không|có\s*được\s*không)\b",
+    r"hạn\s*mức|lệ\s*phí|phí|thời\s*hạn|mục\s*đích)\b",
     re.IGNORECASE | re.UNICODE,
 )
 
@@ -185,7 +193,8 @@ _FIELD_DECLARATIONS = re.compile(
 )
 
 _INTERROGATIVE_PATTERNS = re.compile(
-    r"(\?|\b(như\s*thế\s*nào|ra\s*sao|ở\s*đâu|mất\s*bao\s*lâu|bao\s*nhiêu|khi\s*nào|ai\s*có\s*thẩm\s*quyền|được\s*không)\b)",
+    r"(\?|\b(là\s*gì|như\s*thế\s*nào|ra\s*sao|ở\s*đâu|mất\s*bao\s*lâu|bao\s*lâu|bao\s*nhiêu|"
+    r"khi\s*nào|ai\s*có\s*thẩm\s*quyền|được\s*không|có\s*phải\s*không|có\s*cần|hỏi\s*thêm)\b)",
     re.IGNORECASE | re.UNICODE,
 )
 
@@ -202,9 +211,9 @@ def detect_digression(
     Dùng heuristic an toàn:
     - Câu có dấu hiệu khai báo trường (chấm phẩy, từ khóa khai báo) → FILL
     - Câu là số / ngày tháng thuần → FILL
-    - Câu ngắn (≤ 6 từ) không dấu hỏi và không từ khóa luật → FILL
-    - Câu có dấu hỏi hoặc từ khóa pháp lý thực sự mang tính hỏi → ASK_LEGAL
-    - Mặc định an toàn: FILL
+    - Câu trần thuật không có dấu hỏi và không có cụm nghi vấn/hỏi luật → FILL
+      (tránh bắt nhầm câu trả lời thật như "chuyển mục đích sử dụng đất", "miễn giảm theo quy định")
+    - Câu có dấu hỏi, cụm nghi vấn, hoặc cụm hỏi pháp lý rõ ràng → ASK_LEGAL
     """
     text = user_message.strip()
 
@@ -214,23 +223,28 @@ def detect_digression(
 
     # Fast-path 2: Nếu câu chứa dấu chấm phẩy hoặc dấu hiệu khai báo trường → chắc chắn là FILL
     if ";" in text or _FIELD_DECLARATIONS.search(text):
-        # Trừ khi câu là câu hỏi đơn thuần không có phân tách trường
         if not (text.endswith("?") and ";" not in text and not _FIELD_DECLARATIONS.search(text)):
             return "FILL"
 
-    # Fast-path 3: Câu rất ngắn (≤ 6 từ) và không có dấu hỏi → câu trả lời form
-    word_count = len(text.split())
     has_question_mark = "?" in text
+    has_interrogative = bool(_INTERROGATIVE_PATTERNS.search(text))
+    has_explicit_legal_question = bool(_LEGAL_QUESTION_PHRASES.search(text))
 
-    if word_count <= 6 and not has_question_mark and not _LEGAL_KEYWORDS.search(text):
-        return "FILL"
-
-    # Fast-path 4: Có dấu hỏi HOẶC từ khóa pháp lý mang tính tra cứu → hỏi luật
-    if has_question_mark or _INTERROGATIVE_PATTERNS.search(text) or _LEGAL_KEYWORDS.search(text):
-        logger.debug(f"detect_digression → ASK_LEGAL for: '{text[:60]}'")
+    # Fast-path 3: Cụm hỏi pháp lý rõ ràng (VD: "nộp ở đâu", "cần giấy tờ gì", "giải thích giúp tôi")
+    if has_explicit_legal_question:
+        logger.debug(f"detect_digression → ASK_LEGAL (explicit legal phrase) for: '{text[:60]}'")
         return "ASK_LEGAL"
 
-    # Mặc định: coi là câu trả lời form (an toàn hơn là gọi RAG nhầm)
+    # Fast-path 4: Câu có dấu hỏi hoặc cụm nghi vấn → hỏi luật
+    if has_question_mark or has_interrogative:
+        # Ngoại lệ: câu rất ngắn đang trả lời trường kiểu Có/Không như "được không" đã bắt ở trên;
+        # nếu câu có danh từ pháp lý hoặc dấu hỏi/nghi vấn rõ ràng → ASK_LEGAL
+        logger.debug(f"detect_digression → ASK_LEGAL (interrogative) for: '{text[:60]}'")
+        return "ASK_LEGAL"
+
+    # Fast-path 5: Câu trần thuật không có dấu hỏi & không có cụm nghi vấn → FILL
+    # (kể cả khi chứa các danh từ như "mục đích", "quy định", "miễn giảm", "hạn mức"
+    # vì người dùng thường khai báo chính các nội dung đó trong biểu mẫu đất đai)
     return "FILL"
 
 

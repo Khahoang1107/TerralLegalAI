@@ -162,15 +162,62 @@ def is_boolean_like_field(field: dict) -> bool:
     return any(marker in cleaned_name for marker in _LEGACY_BOOL_NAME_MARKERS)
 
 
+_EXACT_SKIP_TOKENS = {"k", "ko", "khong", "không", "chua", "chưa", "no", "none", "skip"}
+_MULTIWORD_SKIP_RE = re.compile(
+    r"\b(?:"
+    r"chua\s+biet|chưa\s+biết|khong\s+biet|không\s+biết|ko\s+biet|k\s+biet|"
+    r"chua\s+ro|chưa\s+rõ|khong\s+ro|không\s+rõ|ko\s+ro|k\s+ro|"
+    r"bo\s+qua|bỏ\s+qua|de\s+trong|để\s+trống|chua\s+co|chưa\s+có|"
+    r"khong\s+co|không\s+có|ko\s+co|k\s+co|khong\s+can|không\s+cần|"
+    r"de\s+sau|để\s+sau|chua\s+tinh|chưa\s+tính|chua\s+xac\s+dinh|chưa\s+xác\s+định"
+    r")\b",
+    re.IGNORECASE | re.UNICODE,
+)
+_POST_COMPLETION_EDIT_RE = re.compile(
+    r"\b(sửa|sua|đổi\s*lại|doi\s*lai|cập\s*nhật|cap\s*nhat|thay\s*đổi|thay\s*doi|chỉnh\s*sửa|chinh\s*sua|điền\s*lại|dien\s*lai)\b",
+    re.IGNORECASE | re.UNICODE,
+)
+
+
+def is_explicit_skip_reply(text: str) -> bool:
+    """Detect genuine skip answers without colliding with normal Vietnamese words containing 'k'."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    # Concrete numbers or emails are real answers, never skips.
+    if re.search(r"[\d@]", raw):
+        return False
+    cleaned = re.sub(r"[^\w\s]", " ", raw.lower())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return False
+    if cleaned in _EXACT_SKIP_TOKENS:
+        return True
+    words = cleaned.split()
+    if len(words) <= 6 and _MULTIWORD_SKIP_RE.search(cleaned):
+        return True
+    return False
+
+
 def build_polished_question(field: dict, is_first: bool = False) -> str:
     from backend.app.rag.agent import get_friendly_name
     field_name = get_friendly_name(field)
     fn_lower = field_name.strip().lower()
 
     if field.get("is_virtual") or str(field.get("key", "")).startswith("section_condition_"):
-        reply = field.get("name") or field.get("description") or "bạn vui lòng cho biết phương án phù hợp nhé?"
+        reply = str(field.get("name") or field.get("description") or "bạn vui lòng cho biết phương án phù hợp nhé?").strip()
         if not reply.endswith("?") and not reply.endswith(":"):
             reply += "?"
+        vtype = str(field.get("type") or "").lower()
+        if vtype in ("boolean", "checkbox") and "có / không" not in reply.lower() and "có/không" not in reply.lower():
+            reply = f"{reply} *(Có / Không)*"
+        elif vtype == "choice":
+            opts = [str(o).strip() for o in (field.get("options") or []) if str(o).strip()]
+            if opts:
+                reply_cf = reply.casefold()
+                mentioned = sum(1 for o in opts if o.casefold() in reply_cf)
+                if mentioned < len(opts):
+                    reply = f"{reply}\n*(Các phương án: {' | '.join(opts)})*"
         if is_first:
             return reply[0].lower() + reply[1:] if len(reply) > 1 else reply
         return reply[0].upper() + reply[1:] if len(reply) > 1 else reply
@@ -276,7 +323,12 @@ async def _execute_chat(
                 raise HTTPException(status_code=404, detail="Không tìm thấy cuộc trò chuyện")
             conv_record = existing_conv
 
-        from backend.app.core.intent_router import detect_explicit_chat_mode, detect_out_of_scope, match_form_intent
+        from backend.app.core.intent_router import (
+            detect_digression,
+            detect_explicit_chat_mode,
+            detect_out_of_scope,
+            match_form_intent,
+        )
         if detect_out_of_scope(request.question):
             user_msg = Message(
                 id=str(uuid.uuid4()),
@@ -360,6 +412,7 @@ async def _execute_chat(
         invalid_fields: list = []  # field keys where collected value is invalid
         result = None  # FormExtractionResult — only set in form path
 
+        post_completion_edit = False
         if conv_record.state and conv_record.state.get("active_form_id"):
             is_form_intent = True
             form_id = conv_record.state["active_form_id"]
@@ -369,42 +422,53 @@ async def _execute_chat(
             invalid_fields = conv_record.state.get("invalid_fields", [])  # persisted from prev turn
             active_form = await db.scalar(select(FormSchema).where(FormSchema.id == form_id))
 
-            # ── Nếu form đã hoàn thành trước đó, trả về hướng dẫn xem biểu mẫu ──
+            # ── Nếu form đã hoàn thành trước đó:
+            #    - Hỏi pháp lý/thủ tục → cho qua RAG (vẫn giữ nguyên biểu mẫu đã hoàn thành)
+            #    - Yêu cầu sửa/đổi thông tin → cho vào luồng form để cập nhật lại collected_data
+            #    - Tin nhắn thông thường → nhắc mở & tải biểu mẫu
             if conv_record.state.get("is_complete") and active_form:
-                chat_history = await _load_chat_history(db, conversation_id)
-                user_msg = Message(
-                    id=str(uuid.uuid4()),
-                    conversation_id=conversation_id,
-                    role="user",
-                    content=request.question,
-                )
-                db.add(user_msg)
-                
-                answer_text = "Biểu mẫu của bạn đã hoàn thành! Bạn có thể nhấn nút **\"Xem & Chỉnh sửa biểu mẫu\"** phía trên để xem lại và tải xuống."
-                assistant_msg = Message(
-                    id=str(uuid.uuid4()),
-                    conversation_id=conversation_id,
-                    role="assistant",
-                    content=answer_text,
-                    intent="form_filling",
-                )
-                db.add(assistant_msg)
-                await db.commit()
-                
-                return ChatResponse(
-                    answer=answer_text,
-                    citations=[],
-                    confidence=1.0,
-                    intent="form_filling",
-                    procedure_type=active_form.procedure_type,
-                    conversation_id=conversation_id,
-                    message_id=assistant_msg.id,
-                    latency_ms=0,
-                    is_fallback=False,
-                    form_completed=True,
-                    form_id=str(active_form.id),
-                    collected_data=collected_data,
-                )
+                if _POST_COMPLETION_EDIT_RE.search(request.question):
+                    post_completion_edit = True
+                    last_asked_field = None
+                elif (
+                    detect_explicit_chat_mode(request.question) == "rag"
+                    or detect_digression(request.question) == "ASK_LEGAL"
+                ):
+                    is_form_intent = False
+                else:
+                    user_msg = Message(
+                        id=str(uuid.uuid4()),
+                        conversation_id=conversation_id,
+                        role="user",
+                        content=request.question,
+                    )
+                    db.add(user_msg)
+
+                    answer_text = "Biểu mẫu của bạn đã hoàn thành! Bạn có thể nhấn nút **\"Xem & Chỉnh sửa biểu mẫu\"** phía trên để xem lại và tải xuống. Nếu cần sửa trường nào hoặc hỏi thêm quy định pháp luật, bạn cứ nhắn trực tiếp cho tôi nhé."
+                    assistant_msg = Message(
+                        id=str(uuid.uuid4()),
+                        conversation_id=conversation_id,
+                        role="assistant",
+                        content=answer_text,
+                        intent="form_filling",
+                    )
+                    db.add(assistant_msg)
+                    await db.commit()
+
+                    return ChatResponse(
+                        answer=answer_text,
+                        citations=[],
+                        confidence=1.0,
+                        intent="form_filling",
+                        procedure_type=active_form.procedure_type,
+                        conversation_id=conversation_id,
+                        message_id=assistant_msg.id,
+                        latency_ms=0,
+                        is_fallback=False,
+                        form_completed=True,
+                        form_id=str(active_form.id),
+                        collected_data=collected_data,
+                    )
             # ─────────────────────────────────────────────────────────────────────
         else:
             # Chỉ gọi Gemini để định tuyến khi người dùng thực sự có ý định
@@ -544,7 +608,21 @@ Yêu cầu:
 
             agent = get_form_agent(req)
             from backend.app.core.form_flow import extract_multi_fields_deterministic
-            det_fields = extract_multi_fields_deterministic(request.question, active_form.fields or [])
+            from backend.app.rag.agent import is_auto_fill_field, quick_validate_value, get_friendly_name, normalize_field_value
+
+            field_map: dict = {f.get("key", ""): f for f in (active_form.fields or [])}
+            raw_det_fields = extract_multi_fields_deterministic(request.question, active_form.fields or [])
+            det_fields: dict = {}
+            for det_k, det_v in raw_det_fields.items():
+                fdef = field_map.get(det_k)
+                if not fdef or fdef.get("value_source") == "formula":
+                    continue
+                if det_v == "__SKIPPED__":
+                    det_fields[det_k] = "__SKIPPED__"
+                    continue
+                norm_det = normalize_field_value(fdef, det_v)
+                if is_auto_fill_field(fdef) or quick_validate_value(fdef, norm_det):
+                    det_fields[det_k] = norm_det
             if det_fields:
                 logger.info(f"Deterministic extraction pre-run captured {len(det_fields)} fields: {list(det_fields.keys())}")
                 collected_data.update(det_fields)
@@ -552,40 +630,22 @@ Yêu cầu:
             # ── DETERMINISTIC SKIP DETECTION FOR LAST ASKED FIELD ────────────────
             if last_asked_field and last_asked_field.get("key") and not last_asked_field.get("composite_group_id"):
                 l_key = last_asked_field["key"]
-                l_field = next((f for f in (active_form.fields or []) if f.get("key") == l_key), None)
+                l_field = field_map.get(l_key)
                 if l_field:
-                    cleaned_ans = re.sub(r"[^\w\s]", " ", request.question.strip().lower())
-                    words = cleaned_ans.split()
-                    l_type = str(l_field.get("type", "string")).lower()
-                    is_bool_field = (l_type in ("boolean", "checkbox") or l_field.get("is_virtual") or l_key.startswith("section_condition_"))
-                    
+                    is_bool_field = (
+                        is_boolean_like_field(l_field)
+                        or bool(l_field.get("is_virtual"))
+                        or l_key.startswith("section_condition_")
+                    )
                     if not is_bool_field:
                         is_optional = not l_field.get("required")
                         l_name_lower = str(l_field.get("name", "")).lower()
                         is_address_subfield = any(sub in l_name_lower for sub in ["số nhà", "đường", "tổ", "thôn", "ngõ", "hẻm", "tòa nhà"])
                         is_skippable_name = any(sub in l_name_lower for sub in ["tỷ lệ", "hệ số", "phân bổ", "email", "đại lý", "hạn mức", "ghi chú"])
 
-                        if is_optional or is_address_subfield or is_skippable_name:
-                            skip_phrases = [
-                                "chua biet", "chưa biết", "khong biet", "không biết", "ko biet", "k biet",
-                                "chua ro", "chưa rõ", "khong ro", "không rõ", "ko ro", "k ro",
-                                "bo qua", "bỏ qua", "skip", "de trong", "để trống", "chua co", "chưa có",
-                                "khong co", "không có", "ko co", "k co", "khong can", "không cần",
-                                "de sau", "để sau", "chua tinh", "chưa tính", "chua ro", "chưa rõ",
-                                "chua xac dinh", "chưa xác định",
-                                "ko", "k", "khong", "không", "chua", "chưa"
-                            ]
-                            is_skip = False
-                            if len(words) <= 6:
-                                for sp in skip_phrases:
-                                    if sp in cleaned_ans:
-                                        is_skip = True
-                                        break
-                                if not is_skip and cleaned_ans.strip() in {"ko", "k", "khong", "không", "chua", "chưa", "none", "no"}:
-                                    is_skip = True
-                            if is_skip:
-                                logger.info(f"Deterministic skip triggered for field {l_key} ({l_field.get('name')}): user said '{request.question}'")
-                                collected_data[l_key] = "__SKIPPED__"
+                        if (is_optional or is_address_subfield or is_skippable_name) and is_explicit_skip_reply(request.question):
+                            logger.info(f"Deterministic skip triggered for field {l_key} ({l_field.get('name')}): user said '{request.question}'")
+                            collected_data[l_key] = "__SKIPPED__"
 
             asked_composite_groups = list(flow_state.get("asked_composite_groups", []))
             result = await agent.run_extraction(
@@ -602,8 +662,6 @@ Yêu cầu:
             )
             
             # ── UPDATE collected_data + DATA QUALITY VALIDATION ────────────────
-            from backend.app.rag.agent import is_auto_fill_field, quick_validate_value, get_friendly_name, normalize_field_value
-            field_map: dict = {f.get("key", ""): f for f in (active_form.fields or [])}
             new_invalid_fields: list = []
 
             for extracted in result.extracted_fields:
@@ -657,6 +715,19 @@ Yêu cầu:
                     auto_skipped_comp = finalize_composite_group_turn(active_form.fields or [], comp_id, collected_data)
                     if auto_skipped_comp:
                         logger.info(f"Composite group '{comp_id}': auto-skipped optional sub-fields {auto_skipped_comp}")
+                elif is_explicit_skip_reply(request.question):
+                    unfilled_members = [
+                        m for m in comp_members
+                        if str(m.get("key") or "")
+                        and not is_real_value(collected_data.get(str(m.get("key") or "")))
+                        and collected_data.get(str(m.get("key") or "")) != "__SKIPPED__"
+                    ]
+                    if unfilled_members and all(not m.get("required") for m in unfilled_members):
+                        for m in unfilled_members:
+                            collected_data[str(m["key"])] = "__SKIPPED__"
+                        if comp_id not in asked_composite_groups:
+                            asked_composite_groups.append(comp_id)
+                        logger.info(f"Composite group '{comp_id}': user skipped all-optional group")
 
             # Deterministic flow: applies/reopens dependent branches and settles
             # one-of groups.  The provenance lets a later parent answer reopen
@@ -687,25 +758,23 @@ Yêu cầu:
             invalid_fields = [key for key in invalid_fields if key in missing_keys]
             
             invalid_missing = [f for f in missing_fields if f.get("key") in invalid_fields]
-            
+
             # 2. Đánh giá lại is_complete
             # Form hoàn thành khi không còn field nào trong missing_fields VÀ không có invalid_fields
             all_personal_filled = len(missing_fields) == 0 and not invalid_fields
-            
-            
-            invalid_missing = [f for f in missing_fields if f.get("key") in invalid_fields]
-            
-            # 2. Đánh giá lại is_complete
-            # Form hoàn thành khi không còn field nào trong missing_fields VÀ không có invalid_fields
-            all_personal_filled = len(missing_fields) == 0 and not invalid_fields
-            
+
             if all_personal_filled:
                 logger.info("Ground-truth check: all personal fields filled → forcing is_complete=True")
                 from backend.app.rag.agent import FormExtractionResult
+                complete_msg = (
+                    "Dạ, tôi đã cập nhật lại thông tin vào biểu mẫu. Bạn có thể nhấn nút **\"Xem & Chỉnh sửa biểu mẫu\"** để kiểm tra và tải xuống."
+                    if post_completion_edit
+                    else "Dạ, tôi đã thu thập đủ thông tin cần thiết để hoàn thiện biểu mẫu. Biểu mẫu của bạn đã sẵn sàng để xem và tải xuống."
+                )
                 result = FormExtractionResult(
                     extracted_fields=result.extracted_fields,
                     is_complete=True,
-                    assistant_reply="Dạ, tôi đã thu thập đủ thông tin cần thiết để hoàn thiện biểu mẫu. Biểu mẫu của bạn đã sẵn sàng để xem và tải xuống.",
+                    assistant_reply=complete_msg,
                     next_field_key=None,
                     next_field_name=None,
                 )
@@ -789,6 +858,10 @@ Yêu cầu:
                 ):
                     # Chuẩn hóa ngay câu hỏi Có/Không hoặc câu hỏi ngô nghê do LLM sinh ra
                     result.assistant_reply = build_polished_question(asked_field, is_first=False)
+                elif not is_digression_reply and str(asked_field.get("type") or "").lower() == "choice":
+                    opts = [str(o).strip() for o in (asked_field.get("options") or []) if str(o).strip()]
+                    if opts and sum(1 for o in opts if o.casefold() in result.assistant_reply.casefold()) < len(opts):
+                        result.assistant_reply = f"{result.assistant_reply}\n*(Các phương án: {' | '.join(opts)})*"
                 result.assistant_reply, flow_state["introduced_groups"] = prepend_group_introduction(
                     active_form.fields or [], result.next_field_key,
                     result.assistant_reply, flow_state.get("introduced_groups", []),
