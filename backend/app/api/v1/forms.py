@@ -252,22 +252,137 @@ def _cleanup_export_file(path: str) -> None:
     except Exception as e:
         logger.error(f"Error cleaning up file {path}: {e}")
 
+def _is_checkbox_field(field: Dict[str, Any]) -> bool:
+    """Return True if a physical schema field represents a checkbox on the form.
+
+    Recognizes explicit boolean/checkbox types, derived PDF tickboxes (from
+    Có/Không + Tự tick X groups), and manually drawn small square visual zones.
+    """
+    if not isinstance(field, dict):
+        return False
+    if field.get("is_virtual") or str(field.get("key") or "").startswith("section_condition_"):
+        return False
+    ftype = str(field.get("type") or "").lower()
+    if ftype in ("boolean", "checkbox"):
+        return True
+    if ftype == "digit_group":
+        return False
+    if isinstance(field.get("derived_from"), dict) and field["derived_from"].get("field"):
+        return True
+    zones = field.get("visual_zones") or []
+    if zones and all(
+        isinstance(z, dict)
+        and 0 < float(z.get("width") or 0) <= 26
+        and 0 < float(z.get("height") or 0) <= 26
+        and abs(float(z.get("width") or 0) - float(z.get("height") or 0)) <= 8
+        for z in zones
+    ):
+        return True
+    return False
+
+
+def _evaluate_checkbox_value(field: Dict[str, Any], payload: dict) -> bool:
+    """Evaluate whether a physical checkbox field should be ticked (X)."""
+    true_values = {"có", "co", "yes", "true", "1", "x", "☑", "rồi", "đúng"}
+    value = payload.get(field.get("key"))
+    if value in (None, "", "__SKIPPED__"):
+        value = payload.get(field.get("name"))
+    had_explicit_value = value not in (None, "", "__SKIPPED__")
+    if not had_explicit_value:
+        derived = field.get("derived_from")
+        if isinstance(derived, dict) and derived.get("field"):
+            parent_val = payload.get(derived["field"])
+            if parent_val not in (None, "", "__SKIPPED__"):
+                parent_true = (
+                    parent_val.strip().casefold() in true_values
+                    if isinstance(parent_val, str)
+                    else bool(parent_val)
+                )
+                expected_bool = derived.get("value", True)
+                value = (parent_true == bool(expected_bool)) if isinstance(expected_bool, bool) else (
+                    str(parent_val).strip().casefold() == str(expected_bool).strip().casefold()
+                )
+                had_explicit_value = True
+    if value in (None, "", "__SKIPPED__"):
+        value = False
+    if isinstance(value, str):
+        is_true = value.strip().casefold() in true_values
+    else:
+        is_true = bool(value)
+    if not is_true and not had_explicit_value:
+        dep = field.get("depends_on")
+        if dep and isinstance(dep, dict) and dep.get("field"):
+            parent_val = payload.get(dep["field"])
+            expected_val = dep.get("value")
+            # Only infer checked state for legacy string choice-option checkboxes,
+            # never for boolean section visibility conditions.
+            if (
+                parent_val not in (None, "", "__SKIPPED__")
+                and isinstance(expected_val, str)
+                and expected_val.strip()
+            ):
+                if str(parent_val).strip().casefold() == expected_val.strip().casefold():
+                    is_true = True
+    return is_true
+
+
+def _extract_docx_bound_keys(stream) -> set[str]:
+    """Return all field keys bound as {{ key }} or {% if key %} inside a DOCX stream."""
+    pos = stream.tell()
+    try:
+        d = docx.Document(stream)
+        texts = [p.text for p in d.paragraphs]
+        for t in d.tables:
+            for r in t.rows:
+                for c in r.cells:
+                    texts.extend(p.text for p in c.paragraphs)
+        full = "\n".join(texts)
+        keys = set(re.findall(r"\{\{\s*(\w+)\s*\}\}", full))
+        keys.update(re.findall(r"\{%\s*if\s+(\w+)\s*%\}", full))
+        return keys
+    except Exception:
+        return set()
+    finally:
+        stream.seek(pos)
+
+
+def _find_vietnamese_font_path() -> Optional[str]:
+    """Locate a Unicode TTF font inside the container/OS for Vietnamese PDF text overlay."""
+    candidates = [
+        "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        r"C:\Windows\Fonts\times.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return None
+
+
 def prepare_render_payload(form: FormSchema, payload_dict: dict) -> dict:
     """Chuẩn hóa giá trị boolean và tách chuỗi cho digit_group."""
     print("DEBUG PAYLOAD_DICT:", payload_dict)
     TRUE_VALUES = {"có", "co", "yes", "true", "1", "x", "☑", "rồi", "đúng"}
     
     field_types = {}
+    checkbox_keys: set[str] = set()
     if form and isinstance(form.fields, list):
         for f in form.fields:
             if isinstance(f, dict):
                 field_types[f.get("name")] = f.get("type")
                 if f.get("key"):
                     field_types[f.get("key")] = f.get("type")
+                if _is_checkbox_field(f):
+                    if f.get("key"):
+                        checkbox_keys.add(f["key"])
+                    if f.get("name"):
+                        checkbox_keys.add(f["name"])
                     
     normalized = {}
     for k, v in payload_dict.items():
-        is_boolean = field_types.get(k) in ("boolean", "checkbox")
+        is_boolean = field_types.get(k) in ("boolean", "checkbox") or k in checkbox_keys
         
         if isinstance(v, str) and v == "__SKIPPED__":
             normalized[k] = ""
@@ -544,70 +659,79 @@ def _collect_digit_group_values(form: FormSchema, payload: dict) -> list[str]:
 def _collect_boolean_control_values(form: FormSchema, payload: dict) -> list[bool]:
     """Return only checkboxes physically present on the Word/PDF template."""
     from backend.app.core.form_flow import order_fields
-    true_values = {"có", "co", "yes", "true", "1", "x", "☑", "rồi", "đúng"}
     values: list[bool] = []
     for field in order_fields(form.fields or []):
-        if not isinstance(field, dict):
+        if not _is_checkbox_field(field):
             continue
-        ftype = str(field.get("type") or "").lower()
-        if ftype not in ("boolean", "checkbox"):
-            continue
-        # section_condition_* and virtual fields control the interview flow;
-        # they are not physical boxes on the government form and must not shift the PDF box order.
-        if field.get("is_virtual") or str(field.get("key") or "").startswith("section_condition_"):
-            continue
-        value = payload.get(field.get("key"))
-        if value is None:
-            value = payload.get(field.get("name"))
-        if value is None:
-            derived = field.get("derived_from")
-            if isinstance(derived, dict) and derived.get("field"):
-                parent_val = payload.get(derived["field"])
-                if parent_val not in (None, "", "__SKIPPED__"):
-                    parent_true = (
-                        parent_val.strip().casefold() in true_values
-                        if isinstance(parent_val, str)
-                        else bool(parent_val)
-                    )
-                    expected_bool = derived.get("value", True)
-                    value = (parent_true == bool(expected_bool)) if isinstance(expected_bool, bool) else (
-                        str(parent_val).strip().casefold() == str(expected_bool).strip().casefold()
-                    )
-        if value is None:
-            value = False
-        is_true = False
-        if isinstance(value, str):
-            is_true = value.strip().casefold() in true_values
-        else:
-            is_true = bool(value)
-        if not is_true:
-            dep = field.get("depends_on")
-            if dep and isinstance(dep, dict) and dep.get("field"):
-                parent_val = payload.get(dep["field"])
-                expected_val = dep.get("value")
-                if parent_val is not None and expected_val is not None:
-                    if str(parent_val).strip().casefold() == str(expected_val).strip().casefold():
-                        is_true = True
-        values.append(is_true)
+        values.append(_evaluate_checkbox_value(field, payload))
     return values
+
+
+def _draw_checkbox_mark(checkbox_page: Any, box: Any, target_type: str, is_checked: bool) -> None:
+    """Draw a clean X inside a checkbox rect/glyph when checked."""
+    import fitz
+    if not is_checked:
+        return
+    if target_type == "rectangle":
+        checkbox_page.draw_rect(box, color=None, fill=(1, 1, 1), overlay=True)
+        checkbox_page.draw_rect(box, color=(0, 0, 0), width=0.8, overlay=True)
+        x_font_size = min(9.5, max(6.0, box.height * 0.68))
+        rc = checkbox_page.insert_textbox(
+            box, "X", fontname="hebo",
+            fontsize=x_font_size, align=1,
+            color=(0, 0, 0), overlay=True,
+        )
+        if rc < 0:
+            cx = (box.x0 + box.x1) / 2.0 - x_font_size * 0.33
+            cy = (box.y0 + box.y1) / 2.0 + x_font_size * 0.35
+            checkbox_page.insert_text(
+                fitz.Point(cx, cy), "X", fontname="hebo",
+                fontsize=x_font_size, color=(0, 0, 0), overlay=True,
+            )
+    else:
+        checkbox_page.draw_rect(box, color=None, fill=(1, 1, 1), overlay=True)
+        center_x = (box.x0 + box.x1) / 2
+        center_y = (box.y0 + box.y1) / 2
+        size = min(box.width, box.height)
+        if size < 7.0 or size > 16.0:
+            size = 10.0
+        sq_box = fitz.Rect(center_x - size / 2, center_y - size / 2, center_x + size / 2, center_y + size / 2)
+        checkbox_page.draw_rect(sq_box, color=None, fill=(1, 1, 1), overlay=True)
+        checkbox_page.draw_rect(sq_box, color=(0, 0, 0), width=0.7, overlay=True)
+        x_font_size = max(5.5, size * 0.68)
+        rc = checkbox_page.insert_textbox(
+            sq_box, "X", fontname="hebo",
+            fontsize=x_font_size, align=1,
+            color=(0, 0, 0), overlay=True,
+        )
+        if rc < 0:
+            checkbox_page.insert_text(
+                fitz.Point(center_x - x_font_size * 0.33, center_y + x_font_size * 0.35),
+                "X", fontname="hebo", fontsize=x_font_size, color=(0, 0, 0), overlay=True,
+            )
 
 
 def _overlay_form_controls(
     pdf_path: str,
     digit_values: list[str],
     boolean_values: list[bool],
+    *,
+    form: Optional[FormSchema] = None,
+    payload: Optional[dict] = None,
+    bound_keys: Optional[set[str]] = None,
 ) -> None:
-    """Điền control vẽ nổi theo type admin: digit_group và boolean.
+    """Điền control vẽ nổi (checkbox, digit_group) và ô text tự vẽ (visual_zones chưa bind Jinja).
 
-    Không dùng tên nhãn nghiệp vụ (MST, giấy chứng nhận, ...). Các cụm ô số và
-    checkbox được quét theo thứ tự đọc trên PDF rồi ghép lần lượt với fields
-    cùng type đã lưu trong schema.
+    Ưu tiên khớp theo tọa độ `visual_zones` của từng field (hỗ trợ chính xác các ô
+    lặp lại trên nhiều trang như trang 2 & trang 3 và ô tự thêm bằng + Thêm vùng).
+    Với biểu mẫu cũ chưa có `visual_zones`, fallback sang khớp tuần tự theo thứ tự đọc.
     """
     import fitz
+    from backend.app.core.form_flow import order_fields
 
     pdf = fitz.open(pdf_path)
     checkbox_targets: list[tuple[int, Any, Any, str]] = []
-    digit_rows: list[tuple[Any, list[Any]]] = []
+    digit_rows: list[tuple[int, Any, list[Any]]] = []
     for page_index, control_page in enumerate(pdf):
         rectangles = [drawing["rect"] for drawing in control_page.get_drawings()]
         square_rows: list[list[Any]] = []
@@ -622,27 +746,18 @@ def _overlay_form_controls(
                 square_rows[-1].append(square)
 
         for row in square_rows:
-            # MST rows contain many adjacent cells. Checkbox/choice rows contain
-            # only a handful of isolated squares.
             if len(row) >= 5:
-                # Word may expose both an outer and inner border; keep one box
-                # per x position so digits are not painted twice.
                 unique: list[Any] = []
                 for rect in sorted(row, key=lambda item: item.x0):
                     if not unique or abs(unique[-1].x0 - rect.x0) > 3:
                         unique.append(rect)
-                digit_rows.append((control_page, unique))
+                digit_rows.append((page_index, control_page, unique))
             else:
                 checkbox_targets.extend(
                     (page_index, control_page, rect, "rectangle")
                     for rect in sorted(row, key=lambda item: item.x0)
                 )
 
-        # Word checkboxes may be exported as Wingdings/private-use glyphs
-        # instead of vector rectangles. Treat every small checkbox glyph as a
-        # control and merge it with vector boxes by visual position.
-        # Use character-level scan via rawjson to isolate individual glyphs even
-        # when punctuation (e.g. commas) is immediately attached without whitespace.
         import json as _json
         try:
             raw = _json.loads(control_page.get_text("rawjson"))
@@ -687,41 +802,187 @@ def _overlay_form_controls(
                 continue
         deduplicated_targets.append(target)
 
-    for (_, checkbox_page, box, target_type), is_checked in zip(deduplicated_targets, boolean_values):
-        if is_checked:
-            if target_type == "rectangle":
-                checkbox_page.draw_rect(box, color=None, fill=(1, 1, 1), overlay=True)
-                checkbox_page.draw_rect(box, color=(0, 0, 0), width=0.8, overlay=True)
-                x_font_size = min(9.0, max(5.5, box.height * 0.75))
-                checkbox_page.insert_textbox(
-                    box, "X", fontname="hebo",
-                    fontsize=x_font_size, align=1,
-                    color=(0, 0, 0), overlay=True,
-                )
-            else:
-                # Blank the original glyph area completely first to remove any background glyph
-                checkbox_page.draw_rect(box, color=None, fill=(1, 1, 1), overlay=True)
-                center_x = (box.x0 + box.x1) / 2
-                center_y = (box.y0 + box.y1) / 2
-                size = min(box.width, box.height)
-                if size < 7.0 or size > 16.0:
-                    size = 9.5
-                sq_box = fitz.Rect(center_x - size / 2, center_y - size / 2, center_x + size / 2, center_y + size / 2)
-                checkbox_page.draw_rect(sq_box, color=None, fill=(1, 1, 1), overlay=True)
-                checkbox_page.draw_rect(sq_box, color=(0, 0, 0), width=0.7, overlay=True)
-                checkbox_page.insert_textbox(
-                    sq_box, "X", fontname="hebo",
-                    fontsize=max(5.0, size * 0.75), align=1,
-                    color=(0, 0, 0), overlay=True,
-                )
+    # ── 1. Checkbox overlay (prefer visual_zones coordinates, fallback sequential) ──
+    claimed_cb_indices: set[int] = set()
+    legacy_cb_values: list[bool] = []
+    if form is not None and payload is not None:
+        for field in order_fields(form.fields or []):
+            if not _is_checkbox_field(field):
+                continue
+            is_checked = _evaluate_checkbox_value(field, payload)
+            zones = [z for z in (field.get("visual_zones") or []) if isinstance(z, dict) and z.get("page")]
+            if not zones:
+                legacy_cb_values.append(is_checked)
+                continue
+            for z in zones:
+                p_idx = int(z.get("page", 1)) - 1
+                if p_idx < 0 or p_idx >= len(pdf):
+                    continue
+                zx = float(z.get("x", 0))
+                zy = float(z.get("y", 0))
+                zw = max(8.0, float(z.get("width", 12)))
+                zh = max(8.0, float(z.get("height", 12)))
+                zcx, zcy = zx + zw / 2.0, zy + zh / 2.0
 
-    for (digit_page, cells), digits in zip((row for row in digit_rows if len(row[1]) >= 2), digit_values):
+                # Snap to nearest detected PDF square/glyph within ±22pt on the same page
+                best_idx = None
+                best_dist = 22.0
+                for idx_t, (tp, _, tbox, _) in enumerate(deduplicated_targets):
+                    if tp != p_idx or idx_t in claimed_cb_indices:
+                        continue
+                    tcx = (tbox.x0 + tbox.x1) / 2.0
+                    tcy = (tbox.y0 + tbox.y1) / 2.0
+                    dist = ((tcx - zcx) ** 2 + (tcy - zcy) ** 2) ** 0.5
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_idx = idx_t
+
+                if best_idx is not None:
+                    claimed_cb_indices.add(best_idx)
+                    _, cpage, cbox, ctype = deduplicated_targets[best_idx]
+                    _draw_checkbox_mark(cpage, cbox, ctype, is_checked)
+                elif is_checked:
+                    # Draw directly inside the admin-drawn zone rectangle
+                    zrect = fitz.Rect(zx, zy, zx + zw, zy + zh)
+                    _draw_checkbox_mark(pdf[p_idx], zrect, "rectangle", True)
+    else:
+        legacy_cb_values = list(boolean_values)
+
+    remaining_cb_targets = [
+        target for idx_t, target in enumerate(deduplicated_targets)
+        if idx_t not in claimed_cb_indices
+    ]
+    for (_, checkbox_page, box, target_type), is_checked in zip(remaining_cb_targets, legacy_cb_values):
+        _draw_checkbox_mark(checkbox_page, box, target_type, is_checked)
+
+    # ── 2. Digit-group overlay (prefer visual_zones coordinates, fallback sequential) ──
+    claimed_digit_row_indices: set[int] = set()
+    legacy_digit_values: list[str] = []
+    if form is not None and payload is not None:
+        seen_digit_groups: set[str] = set()
+        for field in order_fields(form.fields or []):
+            if not isinstance(field, dict) or field.get("type") != "digit_group":
+                continue
+            gk = str(field.get("group_key") or field.get("name") or field.get("key") or "")
+            if gk in seen_digit_groups:
+                continue
+            seen_digit_groups.add(gk)
+            raw_val = payload.get(field.get("group_key")) or payload.get(field.get("key")) or payload.get(field.get("name")) or ""
+            digits = "" if raw_val == "__SKIPPED__" else re.sub(r"\D", "", str(raw_val))
+            zones = [z for z in (field.get("visual_zones") or []) if isinstance(z, dict) and z.get("page")]
+            if not zones:
+                legacy_digit_values.append(digits)
+                continue
+            for z in zones:
+                p_idx = int(z.get("page", 1)) - 1
+                zy = float(z.get("y", 0))
+                zh = float(z.get("height", 16))
+                zcy = zy + zh / 2.0
+                best_r_idx = None
+                best_dy = 25.0
+                for r_idx, (rp, _, cells) in enumerate(digit_rows):
+                    if rp != p_idx or r_idx in claimed_digit_row_indices or len(cells) < 2:
+                        continue
+                    rcy = (cells[0].y0 + cells[0].y1) / 2.0
+                    dy = abs(rcy - zcy)
+                    if dy < best_dy:
+                        best_dy = dy
+                        best_r_idx = r_idx
+                if best_r_idx is not None:
+                    claimed_digit_row_indices.add(best_r_idx)
+                    _, digit_page, cells = digit_rows[best_r_idx]
+                    cells_sorted = sorted(cells, key=lambda rect: rect.x0)
+                    for index, cell in enumerate(cells_sorted):
+                        inner = fitz.Rect(cell.x0 + 1, cell.y0 + 1, cell.x1 - 1, cell.y1 - 1)
+                        digit_page.draw_rect(inner, color=None, fill=(1, 1, 1), overlay=True)
+                        if index < len(digits):
+                            digit_page.insert_textbox(inner, digits[index], fontname="helv", fontsize=8, align=1, color=(0, 0, 0), overlay=True)
+    else:
+        legacy_digit_values = list(digit_values)
+
+    remaining_digit_rows = [
+        (dpage, cells) for r_idx, (_, dpage, cells) in enumerate(digit_rows)
+        if r_idx not in claimed_digit_row_indices and len(cells) >= 2
+    ]
+    for (digit_page, cells), digits in zip(remaining_digit_rows, legacy_digit_values):
         cells.sort(key=lambda rect: rect.x0)
         for index, cell in enumerate(cells):
             inner = fitz.Rect(cell.x0 + 1, cell.y0 + 1, cell.x1 - 1, cell.y1 - 1)
             digit_page.draw_rect(inner, color=None, fill=(1, 1, 1), overlay=True)
             if index < len(digits):
                 digit_page.insert_textbox(inner, digits[index], fontname="helv", fontsize=8, align=1, color=(0, 0, 0), overlay=True)
+
+    # ── 3. Unbound visual-zone text fields (e.g. manually added + Thêm vùng without {{tag}} in DOCX) ──
+    if form is not None and payload is not None and bound_keys is not None:
+        font_path = _find_vietnamese_font_path()
+        for field in order_fields(form.fields or []):
+            if not isinstance(field, dict) or field.get("is_virtual"):
+                continue
+            fkey = str(field.get("key") or "")
+            if not fkey or fkey in bound_keys:
+                continue
+            if _is_checkbox_field(field) or field.get("type") == "digit_group":
+                continue
+            raw_val = payload.get(fkey)
+            if raw_val in (None, ""):
+                raw_val = payload.get(field.get("name"))
+            if raw_val in (None, "", "__SKIPPED__"):
+                continue
+            text_val = str(raw_val).strip()
+            if not text_val:
+                continue
+            zones = [z for z in (field.get("visual_zones") or []) if isinstance(z, dict) and z.get("page")]
+            for z in zones:
+                p_idx = int(z.get("page", 1)) - 1
+                if p_idx < 0 or p_idx >= len(pdf):
+                    continue
+                zx = float(z.get("x", 0))
+                zy = float(z.get("y", 0))
+                zw = max(20.0, float(z.get("width", 100)))
+                zh = max(12.0, float(z.get("height", 14)))
+                page_obj = pdf[p_idx]
+                box = fitz.Rect(zx, zy - 1.5, zx + zw, zy + max(zh, 14.0) + 2.5)
+                page_obj.draw_rect(box, color=None, fill=(1, 1, 1), overlay=True)
+                base_size = min(10.5, max(8.0, zh * 0.68))
+                written = False
+                for fs in (base_size, max(7.5, base_size - 1.5), 7.0):
+                    if font_path:
+                        rc = page_obj.insert_textbox(
+                            box,
+                            text_val,
+                            fontname="vnserif",
+                            fontfile=font_path,
+                            fontsize=fs,
+                            align=0,
+                            color=(0, 0, 0),
+                            overlay=True,
+                        )
+                    else:
+                        rc = page_obj.insert_textbox(
+                            box,
+                            text_val,
+                            fontname="helv",
+                            fontsize=fs,
+                            align=0,
+                            color=(0, 0, 0),
+                            overlay=True,
+                        )
+                    if rc >= 0:
+                        written = True
+                        break
+                if not written:
+                    baseline = fitz.Point(zx + 1.0, zy + max(zh, 11.0) - 1.5)
+                    if font_path:
+                        page_obj.insert_text(
+                            baseline, text_val, fontname="vnserif", fontfile=font_path,
+                            fontsize=8.5, color=(0, 0, 0), overlay=True,
+                        )
+                    else:
+                        page_obj.insert_text(
+                            baseline, text_val, fontname="helv",
+                            fontsize=8.5, color=(0, 0, 0), overlay=True,
+                        )
+
     pdf.save(pdf_path + ".overlay")
     pdf.close()
     os.replace(pdf_path + ".overlay", pdf_path)
@@ -963,7 +1224,8 @@ async def generate_form(
         raise HTTPException(status_code=404, detail="Không tìm thấy file DOCX gốc")
         
     try:
-        doc = DocxTemplate(bound_template_stream(template_path, form.mapping or {}, form.fields or []))
+        tpl_stream = bound_template_stream(template_path, form.mapping or {}, form.fields or [])
+        doc = DocxTemplate(tpl_stream)
         
         # Build robust render context mapping both keys and labels
         render_context = _build_render_context(
@@ -1099,7 +1361,9 @@ async def export_form(
         )
 
     try:
-        doc = DocxTemplate(bound_template_stream(template_path, form.mapping or {}, form.fields or []))
+        tpl_stream = bound_template_stream(template_path, form.mapping or {}, form.fields or [])
+        bound_keys = _extract_docx_bound_keys(tpl_stream)
+        doc = DocxTemplate(tpl_stream)
         
         if isinstance(payload, str):
             import json
@@ -1151,6 +1415,9 @@ async def export_form(
                     output_pdf,
                     _collect_digit_group_values(form, payload_dict),
                     _collect_boolean_control_values(form, payload_dict),
+                    form=form,
+                    payload=payload_dict,
+                    bound_keys=bound_keys,
                 )
                 return FileResponse(
                     output_pdf,
@@ -1230,11 +1497,14 @@ async def preview_pdf_form(
         raw_source = next((p for p in raw_candidates if os.path.exists(p)), None)
         has_real_payload = bool(payload and any(str(v).strip() for v in payload.values() if v is not None))
 
+        bound_keys: set[str] = set()
         if mode == "admin" and format == "images" and not has_real_payload and raw_source:
             import shutil
             shutil.copy2(raw_source, output_docx)
         else:
-            doc = DocxTemplate(bound_template_stream(template_path, form.mapping or {}, form.fields or []))
+            tpl_stream = bound_template_stream(template_path, form.mapping or {}, form.fields or [])
+            bound_keys = _extract_docx_bound_keys(tpl_stream)
+            doc = DocxTemplate(tpl_stream)
             print("DEBUG PREVIEW DATA:", preview_data)
             doc.render(preview_data)
             _populate_table_data(doc, payload, form)
@@ -1263,6 +1533,9 @@ async def preview_pdf_form(
             output_pdf,
             _collect_digit_group_values(form, payload),
             _collect_boolean_control_values(form, payload),
+            form=form if has_real_payload else None,
+            payload=payload if has_real_payload else None,
+            bound_keys=bound_keys if has_real_payload else None,
         )
 
         with open(output_pdf, "rb") as f:

@@ -4036,6 +4036,7 @@ function FormsView() {
             delete res.alternative_group_name;
             delete res.alternative_branch_name;
             if (sec.pdfBehavior === "checkboxes" && (sec.tickYesField === res.key || sec.tickNoField === res.key)) {
+              res.type = "boolean";
               res.derived_from = {
                 field: `section_condition_${sec.id}`,
                 value: sec.tickYesField === res.key,
@@ -4999,14 +5000,14 @@ function FormsView() {
                                       <option value="">-- Chưa vào nhóm --</option>
                                       {editSections.map(s => {
                                         if (s.mode === "always") {
-                                          return <option key={s.id} value={`always:${s.id}`}>🟢 Cụm: {s.name || "Chưa đặt tên"}</option>;
+                                          return <option key={s.id} value={`always:${s.id}`}>🟢 Tuần tự: {s.name || "Chưa đặt tên"}</option>;
                                         }
                                         if (s.mode === "composite") {
-                                          return <option key={s.id} value={`composite:${s.id}`}>🧩 Hỏi gộp: {s.name || "Chưa đặt tên"}</option>;
+                                          return <option key={s.id} value={`composite:${s.id}`}>🧩 Tự tách ô: {s.name || "Chưa đặt tên"}</option>;
                                         }
                                         if (s.mode === "yes_no") {
                                           return (
-                                            <optgroup key={s.id} label={`${s.pdfBehavior === "checkboxes" ? "✅" : "🔀"} ${s.name || "Nhóm Có/Không"}`}>
+                                            <optgroup key={s.id} label={`${s.pdfBehavior === "checkboxes" ? "✅" : "🔀"} ${s.name || "Rẽ nhánh Có/Không"}`}>
                                               <option value={`yes_no:${s.id}:yes`}>↳ Khi Có: {s.name}</option>
                                               <option value={`yes_no:${s.id}:no`}>↳ Khi Không: {s.name}</option>
                                               <option value={`yes_no:${s.id}:always`}>↳ Luôn hỏi</option>
@@ -5016,7 +5017,7 @@ function FormsView() {
                                         if (s.mode === "one_of") {
                                           if (s.oneOfStyle === "branches") {
                                             return (
-                                              <optgroup key={s.id} label={`◉ ${s.name || "Nhóm Hoặc"}`}>
+                                              <optgroup key={s.id} label={`◉ ${s.name || "Chọn 1 phương án"}`}>
                                                 {s.branches.map(b => (
                                                   <option key={b.id} value={`branch:${s.id}:${b.id}`}>↳ Nhánh: {b.name || "Chưa đặt tên"}</option>
                                                 ))}
@@ -5195,11 +5196,11 @@ function FormsView() {
                                 background: "#ffffff", boxShadow: "0 10px 25px rgba(0,0,0,.1)"
                               }}>
                                 {([
-                                  ["always", "🟢 Cụm thông tin", "Hỏi theo thứ tự, có câu dẫn giới thiệu"],
-                                  ["composite", "🧩 Hỏi gộp & Tự bóc tách", "Hỏi 1 thông tin lớn (VD: địa chỉ đầy đủ), AI tự tách điền vào các ô con"],
-                                  ["yes_no_none", "🔀 Có/Không (mở nhánh)", "Nếu Không thì bỏ qua nhóm, không ghi PDF"],
-                                  ["yes_no_tick", "✅ Có/Không (tự tick PDF)", "Hỏi Có/Không rồi tự đánh dấu vào 2 ô checkbox"],
-                                  ["one_of", "◉ Chỉ cần một (Hoặc)", "Chỉ cần trả lời 1 trong nhiều trường con"]
+                                  ["always", "🟢 Nhóm hỏi tuần tự", "Hỏi lần lượt từng trường theo thứ tự, có câu dẫn mở đầu"],
+                                  ["composite", "🧩 Nhập 1 lần → Tự tách ô con", "Hỏi 1 thông tin lớn (VD: địa chỉ đầy đủ), AI tự tách điền vào các ô con"],
+                                  ["yes_no_none", "🔀 Rẽ nhánh Có/Không", "Hỏi Có/Không để mở hoặc bỏ qua nhóm trường con (không đánh dấu ô tick PDF)"],
+                                  ["yes_no_tick", "✅ Có/Không + Tự đánh dấu X", "Hỏi Có/Không, tự đánh dấu X vào ô Có/Không trên PDF và mở nhánh tương ứng"],
+                                  ["one_of", "◉ Chọn 1 phương án (Hoặc)", "Chỉ cần chọn và khai báo 1 trong nhiều trường hoặc nhánh"]
                                 ] as const).map(([preset, title, desc]) => (
                                   <button
                                     key={preset}
@@ -5282,7 +5283,7 @@ function FormsView() {
                                       border: `1px solid ${section.mode === "always" ? "#bbf7d0" : section.mode === "composite" ? "#ddd6fe" : section.mode === "yes_no" ? "#bfdbfe" : "#fed7aa"}`,
                                       flexShrink: 0
                                     }}>
-                                      {section.mode === "always" ? "🟢 Cụm" : section.mode === "composite" ? "🧩 Hỏi gộp" : section.mode === "yes_no" ? (section.pdfBehavior === "checkboxes" ? "✅ Tick PDF" : "🔀 Có/Không") : "◉ Hoặc"}
+                                      {section.mode === "always" ? "🟢 Tuần tự" : section.mode === "composite" ? "🧩 Tự tách ô" : section.mode === "yes_no" ? (section.pdfBehavior === "checkboxes" ? "✅ Có/Không + Tick X" : "🔀 Rẽ nhánh Có/Không") : "◉ Chọn 1"}
                                     </span>
                                     <span style={{ fontSize: "0.82rem", fontWeight: 700, color: "#1e293b", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                                       {section.name || "(Chưa đặt tên nhóm)"}
@@ -5418,10 +5419,10 @@ function FormsView() {
                                           }}
                                           style={{ padding: "6px 8px", border: "1px solid #cbd5e1", borderRadius: 5, fontSize: "0.78rem", background: "#fff" }}
                                         >
-                                          <option value="always">🟢 Cụm thông tin</option>
-                                          <option value="composite">🧩 Hỏi gộp & Tự bóc tách</option>
-                                          <option value="yes_no">🔀 Có/Không</option>
-                                          <option value="one_of">◉ Chỉ cần một (Hoặc)</option>
+                                          <option value="always">🟢 Nhóm hỏi tuần tự</option>
+                                          <option value="composite">🧩 Nhập 1 lần → Tự tách ô con</option>
+                                          <option value="yes_no">🔀 Rẽ nhánh Có/Không</option>
+                                          <option value="one_of">◉ Chọn 1 phương án (Hoặc)</option>
                                         </select>
                                       </div>
                                     </div>
@@ -5580,8 +5581,8 @@ function FormsView() {
                                             }}
                                             style={{ padding: "4px 8px", border: "1px solid #cbd5e1", borderRadius: 4, fontSize: "0.74rem", background: "#fff" }}
                                           >
-                                            <option value="none">Không ghi gì trên PDF</option>
-                                            <option value="checkboxes">Tự tick checkbox theo câu trả lời</option>
+                                            <option value="none">Chỉ rẽ nhánh câu hỏi (không tick PDF)</option>
+                                            <option value="checkboxes">Tự đánh dấu X vào ô Có/Không trên PDF</option>
                                           </select>
                                         </div>
                                         {section.pdfBehavior === "checkboxes" && (
@@ -5591,10 +5592,13 @@ function FormsView() {
                                               onChange={e => {
                                                 const tickYesField = e.target.value;
                                                 setEditSections(prev => prev.map(item => item.id === section.id ? { ...item, tickYesField } : item));
+                                                if (tickYesField) {
+                                                  setEditFields(prev => prev.map(f => f.key === tickYesField ? { ...f, type: "boolean" } : f));
+                                                }
                                               }}
                                               style={{ flex: 1, minWidth: 140, padding: "5px 7px", border: "1px solid #86efac", borderRadius: 4, fontSize: "0.72rem", background: "#f0fdf4" }}
                                             >
-                                              <option value="">Ô tick khi CÓ...</option>
+                                              <option value="">Ô đánh dấu X khi CÓ...</option>
                                               {physicalFields.filter(f => f.key !== section.tickNoField).map((f, fIdx) => (
                                                 <option key={f.key} value={f.key}>
                                                   #{fIdx + 1} · {f.name || f.key}
@@ -5606,10 +5610,13 @@ function FormsView() {
                                               onChange={e => {
                                                 const tickNoField = e.target.value;
                                                 setEditSections(prev => prev.map(item => item.id === section.id ? { ...item, tickNoField } : item));
+                                                if (tickNoField) {
+                                                  setEditFields(prev => prev.map(f => f.key === tickNoField ? { ...f, type: "boolean" } : f));
+                                                }
                                               }}
                                               style={{ flex: 1, minWidth: 140, padding: "5px 7px", border: "1px solid #fca5a5", borderRadius: 4, fontSize: "0.72rem", background: "#fef2f2" }}
                                             >
-                                              <option value="">Ô tick khi KHÔNG...</option>
+                                              <option value="">Ô đánh dấu X khi KHÔNG...</option>
                                               {physicalFields.filter(f => f.key !== section.tickYesField).map((f, fIdx) => (
                                                 <option key={f.key} value={f.key}>
                                                   #{fIdx + 1} · {f.name || f.key}
@@ -5835,7 +5842,7 @@ function FormsView() {
                                   <div style={{ background: "#fff", border: `1px solid ${isComposite ? "#ddd6fe" : isContinuation ? "#cbd5e1" : "#e2e8f0"}`, borderRadius: 8, padding: "10px 12px", boxShadow: "0 1px 3px rgba(0,0,0,0.03)" }}>
                                     <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 5 }}>
                                       <span style={{ fontSize: "0.68rem", fontWeight: 700, color: isYesNo ? "#2563eb" : isOneOf ? "#ea580c" : isComposite ? "#7c3aed" : "#16a34a" }}>
-                                        {isYesNo ? "🔀 Có/Không" : isOneOf ? "◉ Chọn một" : isComposite ? "🧩 Hỏi gộp & Tự bóc tách" : "🟢 Cụm"}
+                                        {isYesNo ? (section.pdfBehavior === "checkboxes" ? "✅ Có/Không + Tick X" : "🔀 Rẽ nhánh Có/Không") : isOneOf ? "◉ Chọn 1 phương án" : isComposite ? "🧩 Nhập 1 lần → Tự tách ô con" : "🟢 Nhóm hỏi tuần tự"}
                                       </span>
                                       <strong style={{ fontSize: "0.78rem", color: "#1e293b" }}>
                                         {section.name || "(Chưa đặt tên)"} {isContinuation ? <span style={{ fontSize: "0.7rem", color: "#64748b", fontWeight: 500 }}>(phần tiếp theo)</span> : ""}

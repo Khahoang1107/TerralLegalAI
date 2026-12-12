@@ -200,8 +200,36 @@ export default function FormReviewModal({ formId, initialData, onClose }: FormRe
                 const val = getFieldValue(field);
                 const labelText = (field.name && field.name.includes('_') && field.description && !field.description.startsWith('Nhập')) ? field.description : (field.name || field.key);
                 
-                if (field.type === 'boolean' || field.type === 'checkbox') {
-                  const isChecked = ['true', 'có', 'co', 'yes', 'x', '☑', 'rồi', 'đúng', '1'].includes(String(val ?? '').toLowerCase().trim());
+                const isSquareVisualCheckbox =
+                  field.type !== 'digit_group' &&
+                  Array.isArray(field.visual_zones) &&
+                  field.visual_zones.length > 0 &&
+                  field.visual_zones.every(
+                    (z: any) =>
+                      z &&
+                      Number(z.width) > 0 &&
+                      Number(z.width) <= 26 &&
+                      Number(z.height) > 0 &&
+                      Number(z.height) <= 26 &&
+                      Math.abs(Number(z.width) - Number(z.height)) <= 8
+                  );
+                const isCheckboxField =
+                  field.type === 'boolean' ||
+                  field.type === 'checkbox' ||
+                  Boolean(field.derived_from && typeof field.derived_from === 'object' && field.derived_from.field) ||
+                  isSquareVisualCheckbox;
+
+                if (isCheckboxField) {
+                  let effectiveVal = val;
+                  if ((effectiveVal === undefined || effectiveVal === null || effectiveVal === '' || effectiveVal === '__SKIPPED__') && field.derived_from?.field) {
+                    const parentVal = formData[field.derived_from.field];
+                    if (parentVal !== undefined && parentVal !== null && parentVal !== '' && parentVal !== '__SKIPPED__') {
+                      const parentTrue = ['true', 'có', 'co', 'yes', 'x', '☑', 'rồi', 'đúng', '1'].includes(String(parentVal).toLowerCase().trim());
+                      const expected = field.derived_from.value ?? true;
+                      effectiveVal = typeof expected === 'boolean' ? (parentTrue === expected ? 'true' : 'false') : (String(parentVal).toLowerCase().trim() === String(expected).toLowerCase().trim() ? 'true' : 'false');
+                    }
+                  }
+                  const isChecked = ['true', 'có', 'co', 'yes', 'x', '☑', 'rồi', 'đúng', '1'].includes(String(effectiveVal ?? '').toLowerCase().trim());
                   return (
                     <label key={idx} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: "0.875rem", cursor: 'pointer', userSelect: 'none', position: 'relative', zIndex: 10 }}>
                       <input
