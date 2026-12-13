@@ -279,6 +279,71 @@ def apply_flow_rules(
             matches = str(parent_value).strip().casefold() == str(expected).strip().casefold()
         data[key] = "có" if matches else "không"
 
+    # Auto-tick sole checkbox fields bound via string depends_on to a choice condition
+    # (e.g. "Chọn 1 phương án" where each branch is a single PDF checkbox [37]..[40]).
+    # This prevents asking a redundant Yes/No question right after the user picked an option.
+    choice_parent_keys = {
+        str(f.get("key") or "")
+        for f in ordered
+        if f.get("type") == "choice" and f.get("key")
+    }
+    branch_option_counts: Dict[Tuple[str, str], int] = {}
+    for field in ordered:
+        if field.get("derived_from"):
+            continue
+        dep = field.get("depends_on")
+        if isinstance(dep, dict) and str(dep.get("field") or "") in choice_parent_keys and isinstance(dep.get("value"), str):
+            pair = (str(dep["field"]), dep["value"].strip().casefold())
+            branch_option_counts[pair] = branch_option_counts.get(pair, 0) + 1
+
+    def _looks_like_checkbox_option(f: Dict[str, Any]) -> bool:
+        ftype = str(f.get("type") or "").lower()
+        if ftype in ("boolean", "checkbox"):
+            return True
+        if ftype == "digit_group":
+            return False
+        zones = f.get("visual_zones") or []
+        return bool(
+            zones
+            and all(
+                isinstance(z, dict)
+                and str(z.get("field_type") or "").lower() != "text"
+                and (
+                    str(z.get("field_type") or "").lower() in ("checkbox", "boolean")
+                    or int(z.get("idx") or 0) > 10**11
+                )
+                and 0 < float(z.get("width") or 0) <= 26
+                and 0 < float(z.get("height") or 0) <= 26
+                and abs(float(z.get("width") or 0) - float(z.get("height") or 0)) <= 8
+                for z in zones
+            )
+        )
+
+    for field in ordered:
+        if field.get("derived_from"):
+            continue
+        key = field.get("key")
+        dep = field.get("depends_on")
+        if not key or not isinstance(dep, dict):
+            continue
+        parent_key = str(dep.get("field") or "")
+        expected = dep.get("value")
+        if parent_key not in choice_parent_keys or not isinstance(expected, str) or not expected.strip():
+            continue
+        pair = (parent_key, expected.strip().casefold())
+        if branch_option_counts.get(pair, 0) == 1 and _looks_like_checkbox_option(field):
+            parent_value = data.get(parent_key)
+            if parent_value in (None, "", SKIPPED):
+                if key in branch_skipped:
+                    data.pop(key, None)
+                    branch_skipped.discard(key)
+            elif str(parent_value).strip().casefold() == expected.strip().casefold():
+                data[key] = "có"
+                branch_skipped.discard(key)
+            else:
+                data[key] = SKIPPED
+                branch_skipped.add(key)
+
     # Re-evaluate dependencies until parent/child cascades settle.
     changed = True
     while changed:

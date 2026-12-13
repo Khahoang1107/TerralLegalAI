@@ -4073,17 +4073,48 @@ function FormsView() {
             delete res.condition_group_name;
             delete res.condition_behavior;
             delete res.derived_from;
+            const isSquareTickBox =
+              res.type === "boolean" ||
+              res.type === "checkbox" ||
+              (res.type !== "digit_group" &&
+                Array.isArray(res.visual_zones) &&
+                res.visual_zones.length > 0 &&
+                res.visual_zones.every(
+                  (z: any) =>
+                    z &&
+                    String(z.field_type || "").toLowerCase() !== "text" &&
+                    (["checkbox", "boolean"].includes(String(z.field_type || "").toLowerCase()) || Number(z.idx || 0) > 1e11) &&
+                    Number(z.width) > 0 &&
+                    Number(z.width) <= 26 &&
+                    Number(z.height) > 0 &&
+                    Number(z.height) <= 26 &&
+                    Math.abs(Number(z.width) - Number(z.height)) <= 8
+                ));
             if (sec.oneOfStyle === "branches") {
               const b = sec.branches.find(branch => branch.fieldIds.includes(res.key));
               if (b) {
                 res.alternative_branch_name = b.name.trim();
-                res.depends_on = { field: `section_condition_${sec.id}`, value: b.name.trim() };
+                if (isSquareTickBox && b.fieldIds.length === 1) {
+                  res.type = "boolean";
+                  res.derived_from = { field: `section_condition_${sec.id}`, value: b.name.trim() };
+                  res.required = false;
+                  res.depends_on = null;
+                } else {
+                  res.depends_on = { field: `section_condition_${sec.id}`, value: b.name.trim() };
+                }
               } else {
                 delete res.alternative_branch_name;
                 res.depends_on = null;
               }
             } else {
-              res.depends_on = { field: `section_condition_${sec.id}`, value: res.name.trim() };
+              if (isSquareTickBox) {
+                res.type = "boolean";
+                res.derived_from = { field: `section_condition_${sec.id}`, value: res.name.trim() };
+                res.required = false;
+                res.depends_on = null;
+              } else {
+                res.depends_on = { field: `section_condition_${sec.id}`, value: res.name.trim() };
+              }
             }
           }
         } else {
