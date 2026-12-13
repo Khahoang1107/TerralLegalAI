@@ -247,30 +247,28 @@ def build_polished_question(field: dict, is_first: bool = False) -> str:
             q = q[0].upper() + q[1:]
         return q
 
-    # 2. Các trường thông thường
-    sec_title = field.get("section_name") or ""
-    prefix = f"về **{sec_title}**, " if (sec_title and sec_title.lower() not in fn_lower) else ""
+    # 2. Các trường thông thường (tuyệt đối không ghép tên nhóm nội bộ như "Nhóm logic" vào câu hỏi)
     is_opt = not field.get("required")
     opt_suffix = " *(nếu chưa rõ hoặc không có, bạn có thể bỏ qua)*" if is_opt else ""
 
     if any(k in fn_lower for k in ["lần thứ", "lan thu"]):
-        q = f"{prefix}**{field_name}** là lần thứ mấy ạ? (ví dụ: 1, 2...){opt_suffix}"
+        q = f"**{field_name}** là lần thứ mấy ạ? (ví dụ: 1, 2...){opt_suffix}"
     elif any(k in fn_lower for k in ["họ và tên", "họ tên", "tên người", "người nộp thuế", "người sử dụng"]):
-        q = f"{prefix}bạn vui lòng cho biết **{field_name}** là ai ạ?"
+        q = f"bạn vui lòng cho biết **{field_name}** là ai ạ?"
     elif fn_lower.startswith("kỳ tính thuế") or "năm" in fn_lower:
-        q = f"{prefix}**{field_name}** là năm nào ạ?{opt_suffix}"
+        q = f"**{field_name}** là năm nào ạ?{opt_suffix}"
     elif any(k in fn_lower for k in ["ngày", "thời điểm", "tháng"]):
-        q = f"{prefix}**{field_name}** là ngày nào (ngày/tháng/năm) ạ?{opt_suffix}"
+        q = f"**{field_name}** là ngày nào (ngày/tháng/năm) ạ?{opt_suffix}"
     elif any(k in fn_lower for k in ["diện tích", "hạn mức", "số tiền", "giá", "chi phí", "tỷ lệ", "hệ số"]):
-        q = f"{prefix}**{field_name}** là bao nhiêu ạ?{opt_suffix}"
+        q = f"**{field_name}** là bao nhiêu ạ?{opt_suffix}"
     elif any(k in fn_lower for k in ["số nhà", "đường", "tổ", "thôn", "ngõ", "hẻm"]):
-        q = f"{prefix}bạn cho biết **{field_name}** là gì ạ? *(nếu không có có thể bỏ qua)*"
+        q = f"bạn cho biết **{field_name}** là gì ạ? *(nếu không có có thể bỏ qua)*"
     elif any(k in fn_lower for k in ["phường", "xã", "quận", "huyện", "tỉnh", "thành phố", "nơi cấp", "địa chỉ"]):
-        q = f"{prefix}**{field_name}** là ở đâu ạ?{opt_suffix}"
+        q = f"**{field_name}** là ở đâu ạ?{opt_suffix}"
     elif any(k in fn_lower for k in ["số điện thoại", "điện thoại", "sđt", "số cccd", "số cmnd", "mã số thuế", "mst", "số giấy chứng nhận", "thửa đất số", "tờ bản đồ số"]):
-        q = f"{prefix}cho tôi xin thông tin **{field_name}** nhé?{opt_suffix}"
+        q = f"cho tôi xin thông tin **{field_name}** nhé?{opt_suffix}"
     else:
-        q = f"{prefix}bạn cho biết thông tin **{field_name}** nhé?{opt_suffix}"
+        q = f"bạn cho biết thông tin **{field_name}** nhé?{opt_suffix}"
 
     if not is_first:
         q = q[0].upper() + q[1:]

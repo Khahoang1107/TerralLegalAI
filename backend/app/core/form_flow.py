@@ -501,6 +501,21 @@ def get_composite_group_members(
     ]
 
 
+_INTERNAL_GROUP_LABEL_RE = re.compile(
+    r"^(?:nhóm\s*logic(?:\s*\d+)?|nhom\s*logic(?:\s*\d+)?|nhóm\s*\d+|nhom\s*\d+|"
+    r"cụm\s*\d+|cum\s*\d+|chưa\s*đặt\s*tên.*|section_[\w\-]+|group_[\w\-]+|field_[\w\-]+|[a-z0-9_]{1,2})$",
+    re.IGNORECASE | re.UNICODE,
+)
+
+
+def is_internal_group_label(name: str | None) -> bool:
+    """Return True if a section/group label is an internal/placeholder name that must never be shown to citizens."""
+    cleaned = (name or "").strip()
+    if not cleaned:
+        return True
+    return bool(_INTERNAL_GROUP_LABEL_RE.match(cleaned))
+
+
 def build_composite_group_question(
     members: Iterable[Dict[str, Any]],
     is_first: bool = False,
@@ -522,9 +537,13 @@ def build_composite_group_question(
             return q[0].lower() + q[1:]
         return q
 
-    group_name = next(
-        (str(m.get("composite_group_name") or m.get("section_name") or "").strip() for m in member_list if str(m.get("composite_group_name") or m.get("section_name") or "").strip()),
-        "nhóm thông tin này",
+    raw_group_name = next(
+        (
+            str(m.get("composite_group_name") or m.get("section_name") or "").strip()
+            for m in member_list
+            if not is_internal_group_label(str(m.get("composite_group_name") or m.get("section_name") or "").strip())
+        ),
+        "",
     )
     names: List[str] = []
     for m in member_list:
@@ -534,7 +553,10 @@ def build_composite_group_question(
             names.append(clean_name)
 
     parts_hint = f" (gồm: {', '.join(names)})" if names else ""
-    q = f"bạn vui lòng cung cấp đầy đủ thông tin **{group_name}**{parts_hint} trong một câu trả lời nhé?"
+    if raw_group_name:
+        q = f"bạn vui lòng cung cấp đầy đủ thông tin **{raw_group_name}**{parts_hint} trong một câu trả lời nhé?"
+    else:
+        q = f"bạn vui lòng cung cấp đầy đủ các thông tin sau{parts_hint} trong một câu trả lời nhé?"
     if not is_first:
         q = q[0].upper() + q[1:]
     return q

@@ -3655,7 +3655,8 @@ function FormsView() {
         const isOneOf = Boolean(f.alternative_group_id);
         const isYesNo = Boolean(f.condition_group_id);
         const mode: "always" | "yes_no" | "one_of" | "composite" = isComposite ? "composite" : isOneOf ? "one_of" : isYesNo ? "yes_no" : "always";
-        const name = f.composite_group_name || f.alternative_group_name || f.condition_group_name || f.section_name || "Nhóm logic";
+        const rawName = f.composite_group_name || f.alternative_group_name || f.condition_group_name || f.section_name || "";
+        const name = rawName === "Nhóm logic" ? "" : rawName;
         const virtual = rawFields.find((c: any) => c.is_virtual && c.key === `section_condition_${gId}`);
         const question = f.composite_question || virtual?.name || f.question_group || "";
         sectionsMap.set(gId, {

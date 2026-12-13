@@ -15,6 +15,7 @@ from backend.app.core.form_flow import (
     order_fields,
     get_composite_group_members,
     build_composite_group_question,
+    is_internal_group_label,
 )
 from backend.app.core.intent_router import detect_digression
 
@@ -535,13 +536,14 @@ class FormAgent:
         for f in personal_fields:
             req = "Bắt buộc" if f.get("required") else "Tùy chọn"
             desc = f.get("description", "")
-            section_name = f.get("section_name")
+            raw_sec = str(f.get("section_name") or "").strip()
+            section_name = "" if is_internal_group_label(raw_sec) else raw_sec
             field_type = f.get("type", "string")
             choices = f"; lựa chọn: {' | '.join(f.get('options', []))}" if field_type == "choice" else ""
             schema_desc.append(
                 f"- {get_friendly_name(f)} "
                 f"(Key: {f.get('key', '')}, Kiểu: {field_type}, {req}{choices}"
-                f"{', Cụm: ' + section_name if section_name else ''}): {desc}"
+                f"{', Phần: ' + section_name if section_name else ''}): {desc}"
             )
 
         schema_text = "\n".join(schema_desc) or "  (Không có trường cá nhân nào)"
@@ -731,6 +733,7 @@ Sau khi tổng hợp tất cả dữ liệu (bao gồm collected_data cũ + các
   + Nếu hỏi về năm ("Năm cấp", "Kỳ tính thuế"), hãy dùng "năm nào", "năm bao nhiêu". (VD: "Kỳ tính thuế là năm bao nhiêu ạ?")
   + Nếu hỏi về ngày tháng ("Ngày sinh", "Ngày cấp"), hãy dùng "ngày mấy", "ngày bao nhiêu". (VD: "Ngày cấp CMND là ngày mấy ạ?")
   + TUYỆT ĐỐI TRÁNH cách hỏi máy móc như "Bạn vui lòng cung cấp thông tin [Tên trường]". Hãy linh hoạt biến tấu câu hỏi cho giống ngữ điệu của một tư vấn viên thực thụ.
+  + TUYỆT ĐỐI KHÔNG nhắc tên kỹ thuật/nội bộ của hệ thống (như "Nhóm logic", "Cụm", "section_...", "field_...", "key") trong câu trả lời gửi người dùng.
 - Nếu trường bạn chuẩn bị hỏi là "Tùy chọn" (không bắt buộc): Hãy hỏi một cách TỰ NHIÊN, NGẮN GỌN và chỉ cần thêm mở ngoặc nhẹ nhàng (VD: "Đường/phố của thửa đất là gì ạ? (nếu không có, bạn có thể nói 'không có' hoặc 'bỏ qua')"). TUYỆT ĐỐI TRÁNH lặp lại câu văn máy móc dài dòng như "[Tên trường] là một trường tùy chọn, bạn có thể bỏ qua nếu chưa biết. Bạn vui lòng cung cấp thông tin [Tên trường] nhé?".
   → TUYỆT ĐỐI KHÔNG HỎI các trường đã có trong collected_data (trừ trường bị đánh dấu ⚠️).
   → TUYỆT ĐỐI KHÔNG HỎI các trường pháp lý / tự động điền. Bạn tự điền chúng, cấm hỏi người dùng.
