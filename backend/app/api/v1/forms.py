@@ -703,6 +703,94 @@ def _collect_boolean_control_values(form: FormSchema, payload: dict) -> list[boo
     return values
 
 
+def _snap_text_overlay_to_baseline(
+    page_obj: Any, zx: float, zy: float, zw: float, zh: float
+) -> tuple[float, float, float, float, float, float, float]:
+    """Align a manually-drawn text overlay zone with the neighboring label's exact baseline & font size.
+
+    Returns (text_x, baseline_y, fontsize, mask_x0, mask_y0, mask_x1, mask_y1).
+    """
+    zcy = zy + zh / 2.0
+    best_label = None
+    best_score = 1e9
+    all_spans: list[dict] = []
+    try:
+        page_dict = page_obj.get_text("dict")
+        for block in page_dict.get("blocks", []):
+            if block.get("type") != 0:
+                continue
+            for line in block.get("lines", []):
+                for span in line.get("spans", []):
+                    txt = (span.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    bbox = span.get("bbox")
+                    origin = span.get("origin")
+                    if not bbox or not origin:
+                        continue
+                    info = {
+                        "text": txt,
+                        "x0": float(bbox[0]),
+                        "y0": float(bbox[1]),
+                        "x1": float(bbox[2]),
+                        "y1": float(bbox[3]),
+                        "ox": float(origin[0]),
+                        "oy": float(origin[1]),
+                        "size": float(span.get("size") or 11.0),
+                        "is_dots": bool(re.fullmatch(r"[\.\s…_]+", txt)),
+                    }
+                    all_spans.append(info)
+                    if info["is_dots"]:
+                        continue
+                    scy = (info["y0"] + info["y1"]) / 2.0
+                    dy = abs(scy - zcy)
+                    # Label must sit to the left of the zone (or slightly overlapping its left edge) on the same line
+                    if dy <= 14.0 and info["x1"] <= zx + 24.0:
+                        dx = max(0.0, zx - info["x1"])
+                        if dx <= 60.0:
+                            # Prefer spans closest horizontally & vertically, bonus for ending with ":"
+                            score = dy * 3.0 + dx - (8.0 if txt.endswith(":") else 0.0)
+                            if score < best_score:
+                                best_score = score
+                                best_label = info
+    except Exception:
+        best_label = None
+
+    if best_label is not None:
+        fs = min(13.0, max(9.5, best_label["size"]))
+        baseline_y = best_label["oy"]
+        # If the label ends right near the zone's left edge, start right after ": " so no stray dot remains
+        gap = zx - best_label["x1"]
+        if -6.0 <= gap <= 18.0:
+            mask_x0 = best_label["x1"] + 1.5
+            text_x = best_label["x1"] + 3.5
+        else:
+            mask_x0 = zx - 1.0
+            text_x = zx + 1.0
+
+        mask_x1 = max(zx + zw, text_x + 20.0)
+        # Cover any contiguous dot-placeholder spans on the exact same baseline inside/touching the zone
+        for sp in all_spans:
+            if abs(sp["oy"] - baseline_y) > 3.5:
+                continue
+            if sp["is_dots"] and sp["x0"] >= mask_x0 - 4.0 and sp["x0"] <= mask_x1 + 6.0:
+                mask_x1 = max(mask_x1, sp["x1"] + 1.0)
+        # Never clip a real label span sitting to the right on the same line
+        for sp in all_spans:
+            if sp["is_dots"] or abs(sp["oy"] - baseline_y) > 4.0:
+                continue
+            if sp["x0"] > text_x + 8.0:
+                mask_x1 = min(mask_x1, sp["x0"] - 2.5)
+
+        mask_y0 = baseline_y - fs * 0.88
+        mask_y1 = baseline_y + fs * 0.24
+        return text_x, baseline_y, fs, mask_x0, mask_y0, max(mask_x0 + 10.0, mask_x1), mask_y1
+
+    fs = min(12.0, max(9.5, zh * 0.78))
+    baseline_y = zy + zh - max(2.0, zh * 0.18)
+    return zx + 1.0, baseline_y, fs, zx, zy - 1.0, zx + zw, zy + zh + 1.5
+
+
 def _draw_checkbox_mark(checkbox_page: Any, box: Any, target_type: str, is_checked: bool) -> None:
     """Draw a clean X inside a checkbox rect/glyph when checked."""
     import fitz
@@ -991,47 +1079,42 @@ def _overlay_form_controls(
                 zw = max(20.0, float(z.get("width", 100)))
                 zh = max(12.0, float(z.get("height", 14)))
                 page_obj = pdf[p_idx]
-                box = fitz.Rect(zx, zy - 1.5, zx + zw, zy + max(zh, 14.0) + 2.5)
-                page_obj.draw_rect(box, color=None, fill=(1, 1, 1), overlay=True)
-                base_size = min(10.5, max(8.0, zh * 0.68))
-                written = False
-                for fs in (base_size, max(7.5, base_size - 1.5), 7.0):
-                    if font_path:
-                        rc = page_obj.insert_textbox(
-                            box,
-                            text_val,
-                            fontname="vnserif",
-                            fontfile=font_path,
-                            fontsize=fs,
-                            align=0,
-                            color=(0, 0, 0),
-                            overlay=True,
-                        )
-                    else:
-                        rc = page_obj.insert_textbox(
-                            box,
-                            text_val,
-                            fontname="helv",
-                            fontsize=fs,
-                            align=0,
-                            color=(0, 0, 0),
-                            overlay=True,
-                        )
-                    if rc >= 0:
-                        written = True
-                        break
-                if not written:
-                    baseline = fitz.Point(zx + 1.0, zy + max(zh, 11.0) - 1.5)
-                    if font_path:
-                        page_obj.insert_text(
-                            baseline, text_val, fontname="vnserif", fontfile=font_path,
-                            fontsize=8.5, color=(0, 0, 0), overlay=True,
-                        )
-                    else:
-                        page_obj.insert_text(
-                            baseline, text_val, fontname="helv",
-                            fontsize=8.5, color=(0, 0, 0), overlay=True,
-                        )
+                text_x, baseline_y, matched_fs, mask_x0, mask_y0, mask_x1, mask_y1 = _snap_text_overlay_to_baseline(
+                    page_obj, zx, zy, zw, zh
+                )
+                mask_rect = fitz.Rect(mask_x0, mask_y0, mask_x1, mask_y1)
+                page_obj.draw_rect(mask_rect, color=None, fill=(1, 1, 1), overlay=True)
+
+                avail_w = max(20.0, mask_x1 - text_x)
+                # Measure width with matched font; shrink slightly only if text exceeds available single-line width
+                fs = matched_fs
+                try:
+                    font_obj = fitz.Font(fontfile=font_path) if font_path else fitz.Font("helv")
+                    text_w = font_obj.text_length(text_val, fontsize=fs)
+                    if text_w > avail_w and text_w > 0:
+                        fs = max(8.0, fs * (avail_w / text_w))
+                except Exception:
+                    pass
+
+                if font_path:
+                    page_obj.insert_text(
+                        fitz.Point(text_x, baseline_y),
+                        text_val,
+                        fontname="vnserif",
+                        fontfile=font_path,
+                        fontsize=fs,
+                        color=(0, 0, 0),
+                        overlay=True,
+                    )
+                else:
+                    page_obj.insert_text(
+                        fitz.Point(text_x, baseline_y),
+                        text_val,
+                        fontname="helv",
+                        fontsize=fs,
+                        color=(0, 0, 0),
+                        overlay=True,
+                    )
 
     pdf.save(pdf_path + ".overlay")
     pdf.close()
