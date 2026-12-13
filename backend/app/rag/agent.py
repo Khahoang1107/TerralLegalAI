@@ -260,6 +260,73 @@ def quick_validate_value(field: Dict[str, Any], value: str) -> bool:
     return True
 
 
+def get_validation_error_message(field: Dict[str, Any], value: str) -> Optional[str]:
+    """Return a clear, friendly Vietnamese explanation when `value` fails validation, or None if valid."""
+    if not value or value == "__SKIPPED__" or quick_validate_value(field, value):
+        return None
+
+    friendly = get_friendly_name(field)
+    name = str(field.get("name") or "").lower()
+    field_type = str(field.get("type") or "string").lower()
+    raw_val = str(value).strip()
+
+    if _is_cccd_field(name):
+        cleaned = _clean_cccd_value(raw_val)
+        if cleaned.isdigit():
+            return (
+                f"⚠️ Số CCCD bạn vừa nhập (**{cleaned}**) có **{len(cleaned)} chữ số**, "
+                "chưa đúng định dạng **12 chữ số** của thẻ Căn cước công dân. "
+                "Bạn vui lòng kiểm tra và nhập lại đúng **12 chữ số** giúp tôi nhé!"
+            )
+        return (
+            f"⚠️ Số CCCD bạn vừa nhập (**{raw_val}**) chưa đúng định dạng "
+            "(phải gồm đúng **12 chữ số**, không chứa chữ cái). Bạn vui lòng nhập lại nhé!"
+        )
+
+    if "điện thoại" in name or "phone" in name:
+        return (
+            f"⚠️ Số điện thoại bạn vừa nhập (**{raw_val}**) chưa đúng định dạng "
+            "(cần 10–11 chữ số, bắt đầu bằng `0` hoặc `+84`). Bạn vui lòng kiểm tra và nhập lại nhé!"
+        )
+
+    if "email" in name or "hộp điện tử" in name or "thư điện tử" in name:
+        return (
+            f"⚠️ Địa chỉ email (**{raw_val}**) chưa đúng định dạng (ví dụ: `ten@gmail.com`). "
+            "Bạn vui lòng nhập lại hoặc nhắn **không có** để bỏ qua nhé!"
+        )
+
+    if "địa chỉ" in name or ("họ" in name and "tên" in name):
+        return (
+            f"⚠️ Nội dung bạn vừa nhập (**{raw_val}**) có vẻ là tên giấy tờ chứ chưa phải **{friendly}**. "
+            "Bạn vui lòng nhập thông tin cụ thể giúp tôi nhé!"
+        )
+
+    if field_type in ("boolean", "checkbox"):
+        return (
+            f"⚠️ Tôi chưa rõ câu trả lời (**{raw_val}**) là **Có** hay **Không** cho mục **{friendly}**. "
+            "Bạn vui lòng trả lời **Có** hoặc **Không** giúp tôi nhé!"
+        )
+
+    if field_type == "digit_group":
+        return (
+            f"⚠️ Mục **{friendly}** chỉ được nhập chữ số (không chứa chữ cái). "
+            "Bạn vui lòng kiểm tra và nhập lại nhé!"
+        )
+
+    if field_type == "choice":
+        opts = [str(o).strip() for o in (field.get("options") or []) if str(o).strip()]
+        opts_hint = f": **{' | '.join(opts)}**" if opts else ""
+        return (
+            f"⚠️ Tôi chưa xác định rõ phương án bạn chọn từ câu trả lời (**{raw_val}**). "
+            f"Bạn vui lòng chọn một trong các phương án sau{opts_hint} nhé!"
+        )
+
+    return (
+        f"⚠️ Giá trị bạn vừa nhập (**{raw_val}**) chưa phù hợp với mục **{friendly}**. "
+        "Bạn vui lòng kiểm tra và nhập lại giúp tôi nhé!"
+    )
+
+
 
 def normalize_field_value(field: Dict[str, Any], value: str) -> str:
     """

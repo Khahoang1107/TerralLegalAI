@@ -608,7 +608,13 @@ Yêu cầu:
 
             agent = get_form_agent(req)
             from backend.app.core.form_flow import extract_multi_fields_deterministic
-            from backend.app.rag.agent import is_auto_fill_field, quick_validate_value, get_friendly_name, normalize_field_value
+            from backend.app.rag.agent import (
+                get_friendly_name,
+                get_validation_error_message,
+                is_auto_fill_field,
+                normalize_field_value,
+                quick_validate_value,
+            )
 
             field_map: dict = {f.get("key", ""): f for f in (active_form.fields or [])}
             raw_det_fields = extract_multi_fields_deterministic(request.question, active_form.fields or [])
@@ -663,6 +669,7 @@ Yêu cầu:
             
             # ── UPDATE collected_data + DATA QUALITY VALIDATION ────────────────
             new_invalid_fields: list = []
+            invalid_reasons: dict[str, str] = {}
 
             for extracted in result.extracted_fields:
                 if extracted.key not in field_map or field_map[extracted.key].get("value_source") == "formula":
@@ -674,19 +681,21 @@ Yêu cầu:
                     continue
 
                 field_def = field_map.get(extracted.key, {})
-                # Chuẩn hóa giá trị trước khi validate (boolean → có/không, digit → chỏ số)
+                # Chuẩn hóa giá trị trước khi validate (boolean → có/không, digit → chỉ số)
                 normalized_value = normalize_field_value(field_def, extracted.value)
                 # Chỉ validate trường cá nhân (không validate trường tự điền)
                 if not is_auto_fill_field(field_def):
                     if not quick_validate_value(field_def, normalized_value):
-                        # Giá trị sai kiểu → KHÔNG lưu, đánh dấu invalid để hỏi lại
+                        # Giá trị sai kiểu → KHÔNG lưu, đánh dấu invalid kèm lý do rõ ràng để hỏi lại
                         logger.warning(
                             f"Invalid value for '{extracted.key}' ({field_def.get('name', '?')}): "
                             f"'{extracted.value}' (normalized: '{normalized_value}') — removing from collected_data"
                         )
-                        # Xóa khỏi collected_data nếu đã tồn tại
                         collected_data.pop(extracted.key, None)
                         new_invalid_fields.append(extracted.key)
+                        reason = get_validation_error_message(field_def, normalized_value)
+                        if reason:
+                            invalid_reasons[extracted.key] = reason
                         continue
 
                 collected_data[extracted.key] = normalized_value
@@ -797,8 +806,11 @@ Yêu cầu:
                     from backend.app.rag.agent import FormExtractionResult
                     next_reply = result.assistant_reply
                     if next_field:
+                        next_key = str(next_field.get("key") or "")
                         comp_id = str(next_field.get("composite_group_id") or "")
-                        if comp_id and comp_id not in asked_composite_groups and next_field.get("key") not in invalid_fields:
+                        if next_key in invalid_reasons:
+                            next_reply = invalid_reasons[next_key]
+                        elif comp_id and comp_id not in asked_composite_groups and next_key not in invalid_fields:
                             comp_members = [m for m in get_composite_group_members(personal_fields, next_field) if m.get("key") in missing_keys]
                             next_reply = build_composite_group_question(comp_members, is_first=False)
                         else:
@@ -815,6 +827,27 @@ Yêu cầu:
                         next_field_key=next_field.get("key") if next_field else None,
                         next_field_name=next_field.get("name") if next_field else None,
                     )
+                elif (
+                    next_field
+                    and last_asked_field
+                    and last_asked_field.get("key") == next_field.get("key")
+                    and "Quay lại biểu mẫu:" not in result.assistant_reply
+                ):
+                    # Trường hợp LLM tự từ chối nhưng lặp lại câu hỏi chung chung mà không giải thích rõ lý do
+                    next_key = str(next_field.get("key") or "")
+                    reason = invalid_reasons.get(next_key) or (
+                        get_validation_error_message(
+                            next_field,
+                            normalize_field_value(next_field, request.question),
+                        )
+                        if not is_auto_fill_field(next_field)
+                        else None
+                    )
+                    if reason and not any(
+                        kw in result.assistant_reply.lower()
+                        for kw in ("chữ số", "định dạng", "không hợp lệ", "chưa hợp lệ", "chưa đúng", "sai", "thiếu", "thừa")
+                    ):
+                        result.assistant_reply = reason
             # ─────────────────────────────────────────────────────────────────────
 
             # Lưu last_asked_field để lượt sau biết trường nào vừa được hỏi
