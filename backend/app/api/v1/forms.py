@@ -509,6 +509,37 @@ def prepare_render_payload(form: FormSchema, payload_dict: dict) -> dict:
         if k in normalized:
             normalized[k] = ""
 
+    # Propagate values of merged visual_zones (ô gộp) to every old mapped DOCX
+    # template tag belonging to any zone merged into this field (e.g. zone idx 62
+    # -> field_9049 merged into field_9006), so both DOCX and PDF render all merged copies.
+    if form and isinstance(form.fields, list) and isinstance(getattr(form, "mapping", None), dict):
+        active_field_keys = {
+            str(f.get("key") or "")
+            for f in form.fields
+            if isinstance(f, dict) and f.get("key")
+        }
+        mapping_dict = form.mapping or {}
+        for field in form.fields:
+            if not isinstance(field, dict):
+                continue
+            fkey = str(field.get("key") or "")
+            if not fkey:
+                continue
+            val = normalized.get(fkey)
+            if val in (None, ""):
+                val = normalized.get(field.get("name"))
+            if val in (None, ""):
+                continue
+            for z in (field.get("visual_zones") or []):
+                if not isinstance(z, dict):
+                    continue
+                z_idx = z.get("idx")
+                if z_idx is None:
+                    continue
+                mapped_key = mapping_dict.get(str(z_idx))
+                if mapped_key and mapped_key != fkey and mapped_key not in active_field_keys:
+                    normalized[mapped_key] = val
+
     print("DEBUG NORMALIZED:", normalized)
     return normalized
 
@@ -917,14 +948,15 @@ def _overlay_form_controls(
             if index < len(digits):
                 digit_page.insert_textbox(inner, digits[index], fontname="helv", fontsize=8, align=1, color=(0, 0, 0), overlay=True)
 
-    # ── 3. Unbound visual-zone text fields (e.g. manually added + Thêm vùng without {{tag}} in DOCX) ──
+    # ── 3. Unbound visual-zone text fields (including manually drawn zones merged into bound fields) ──
     if form is not None and payload is not None and bound_keys is not None:
         font_path = _find_vietnamese_font_path()
+        mapping_dict = getattr(form, "mapping", None) or {}
         for field in order_fields(form.fields or []):
             if not isinstance(field, dict) or field.get("is_virtual"):
                 continue
             fkey = str(field.get("key") or "")
-            if not fkey or fkey in bound_keys:
+            if not fkey:
                 continue
             if _is_checkbox_field(field) or field.get("type") == "digit_group":
                 continue
@@ -938,6 +970,19 @@ def _overlay_form_controls(
                 continue
             zones = [z for z in (field.get("visual_zones") or []) if isinstance(z, dict) and z.get("page")]
             for z in zones:
+                z_idx = z.get("idx")
+                try:
+                    z_idx_int = int(z_idx) if z_idx is not None else None
+                except (TypeError, ValueError):
+                    z_idx_int = None
+                mapped_key = mapping_dict.get(str(z_idx)) if z_idx is not None else None
+                # Skip zones already rendered natively via a Jinja tag in the DOCX
+                if mapped_key and mapped_key in bound_keys:
+                    continue
+                if fkey in bound_keys and len(zones) == 1 and (z_idx_int is None or z_idx_int <= 10**11):
+                    continue
+                if not mapping_dict and fkey in bound_keys and (z_idx_int is None or z_idx_int <= 10**11):
+                    continue
                 p_idx = int(z.get("page", 1)) - 1
                 if p_idx < 0 or p_idx >= len(pdf):
                     continue
