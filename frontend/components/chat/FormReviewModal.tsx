@@ -26,6 +26,7 @@ export default function FormReviewModal({ formId, initialData, onClose }: FormRe
   const [downloadingWord, setDownloadingWord] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const previewRequestIdRef = useRef(0);
 
   useEffect(() => {
     formsApi.getForm(formId).then(form => {
@@ -33,13 +34,27 @@ export default function FormReviewModal({ formId, initialData, onClose }: FormRe
     }).catch(console.error);
   }, [formId]);
 
-  // Load preview với data bất kỳ (không phụ thuộc state previewUrl)
+  // Load preview với data bất kỳ — chống race-condition khi user gõ liên tục
+  // (bỏ qua kết quả từ các request cũ trả về sau).
   const loadPreview = (data: Record<string, string>) => {
+    const reqId = ++previewRequestIdRef.current;
     setLoadingPreview(true);
     formsApi.previewImages(formId, data)
-      .then(images => setPreviewImages(images))
-      .catch(err => console.error("Lỗi tải bản xem trước", err))
-      .finally(() => setLoadingPreview(false));
+      .then(images => {
+        if (reqId === previewRequestIdRef.current) {
+          setPreviewImages(images);
+        }
+      })
+      .catch(err => {
+        if (reqId === previewRequestIdRef.current) {
+          console.error("Lỗi tải bản xem trước", err);
+        }
+      })
+      .finally(() => {
+        if (reqId === previewRequestIdRef.current) {
+          setLoadingPreview(false);
+        }
+      });
   };
 
   const openPdfInNewTab = async () => {
@@ -67,10 +82,12 @@ export default function FormReviewModal({ formId, initialData, onClose }: FormRe
     mountCountRef.current += 1;
     if (mountCountRef.current <= 1) return; // bỏ qua lần mount đầu
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    // Invalidate any in-flight preview request immediately so stale responses cannot overwrite
+    previewRequestIdRef.current += 1;
     setLoadingPreview(true);
     debounceTimerRef.current = setTimeout(() => {
       loadPreview(formData);
-    }, 400);
+    }, 650);
     return () => {
       if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     };

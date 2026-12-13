@@ -803,6 +803,30 @@ def _snap_text_overlay_to_baseline(
     return zx + 1.0, baseline_y, fs, zx, zy - 1.0, zx + zw, zy + zh + 1.5, max(30.0, zw)
 
 
+def _draw_centered_digit(digit_page: Any, cell: Any, ch: str) -> None:
+    """Draw a single digit centered horizontally and vertically inside an MST box."""
+    import fitz
+    inner = fitz.Rect(cell.x0 + 1, cell.y0 + 1, cell.x1 - 1, cell.y1 - 1)
+    digit_page.draw_rect(inner, color=None, fill=(1, 1, 1), overlay=True)
+    if not ch:
+        return
+    fs = min(11.0, max(8.5, cell.height * 0.62))
+    try:
+        tw = fitz.Font("helv").text_length(ch, fontsize=fs)
+    except Exception:
+        tw = fs * 0.56
+    cx = (cell.x0 + cell.x1) / 2.0
+    cy = (cell.y0 + cell.y1) / 2.0
+    digit_page.insert_text(
+        fitz.Point(cx - tw / 2.0, cy + fs * 0.35),
+        ch,
+        fontname="helv",
+        fontsize=fs,
+        color=(0, 0, 0),
+        overlay=True,
+    )
+
+
 def _draw_checkbox_mark(checkbox_page: Any, box: Any, target_type: str, is_checked: bool) -> None:
     """Draw a clean X inside a checkbox rect/glyph when checked."""
     import fitz
@@ -1029,10 +1053,7 @@ def _overlay_form_controls(
                     _, digit_page, cells = digit_rows[best_r_idx]
                     cells_sorted = sorted(cells, key=lambda rect: rect.x0)
                     for index, cell in enumerate(cells_sorted):
-                        inner = fitz.Rect(cell.x0 + 1, cell.y0 + 1, cell.x1 - 1, cell.y1 - 1)
-                        digit_page.draw_rect(inner, color=None, fill=(1, 1, 1), overlay=True)
-                        if index < len(digits):
-                            digit_page.insert_textbox(inner, digits[index], fontname="helv", fontsize=8, align=1, color=(0, 0, 0), overlay=True)
+                        _draw_centered_digit(digit_page, cell, digits[index] if index < len(digits) else "")
     else:
         legacy_digit_values = list(digit_values)
 
@@ -1043,10 +1064,7 @@ def _overlay_form_controls(
     for (digit_page, cells), digits in zip(remaining_digit_rows, legacy_digit_values):
         cells.sort(key=lambda rect: rect.x0)
         for index, cell in enumerate(cells):
-            inner = fitz.Rect(cell.x0 + 1, cell.y0 + 1, cell.x1 - 1, cell.y1 - 1)
-            digit_page.draw_rect(inner, color=None, fill=(1, 1, 1), overlay=True)
-            if index < len(digits):
-                digit_page.insert_textbox(inner, digits[index], fontname="helv", fontsize=8, align=1, color=(0, 0, 0), overlay=True)
+            _draw_centered_digit(digit_page, cell, digits[index] if index < len(digits) else "")
 
     # ── 3. Unbound visual-zone text fields (including manually drawn zones merged into bound fields) ──
     if form is not None and payload is not None and bound_keys is not None:
