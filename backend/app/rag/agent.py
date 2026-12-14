@@ -50,9 +50,9 @@ _AUTO_FILL_RE = re.compile(
 
 
 def _normalize_no_diacritic(text: str) -> str:
-    """Chuyển chuỗi Unicode có dấu thành không dấu, lowercase."""
+    """Chuyển chuỗi Unicode có dấu thành không dấu, lowercase (gồm cả đ → d)."""
     nfd = unicodedata.normalize("NFD", text)
-    return "".join(c for c in nfd if unicodedata.category(c) != "Mn").lower()
+    return "".join(c for c in nfd if unicodedata.category(c) != "Mn").replace("đ", "d").replace("Đ", "d").lower()
 
 
 def is_auto_fill_field(field: Dict[str, Any]) -> bool:
@@ -241,8 +241,12 @@ def quick_validate_value(field: Dict[str, Any], value: str) -> bool:
     if field_type in ("boolean", "checkbox"):
         normalized = value.lower().strip()
         BOOL_OK = {
-            "có", "co", "yes", "true", "1", "x", "☑", "đúng", "rồi", "được",
-            "không", "khong", "no", "false", "0", "☐", "sai", "chưa", "ko",
+            "có", "co", "yes", "true", "1", "x", "☑", "đúng", "dung", "đúng rồi", "dung roi",
+            "rồi", "roi", "r", "được", "duoc", "đc", "dc", "ok", "vâng", "vang",
+            "dạ", "da", "dạ có", "da co", "phải", "phai", "đồng ý", "dong y", "uh", "ừ",
+            "không", "khong", "no", "false", "0", "☐", "sai", "chưa", "chua", "ko", "k",
+            "kh", "khg", "hk", "kg", "kô", "khoog", "khôg", "hông", "hong",
+            "không có", "khong co", "ko có", "ko co", "k có", "k co", "chưa có", "chua co",
         }
         if normalized not in BOOL_OK:
             return False
@@ -329,14 +333,50 @@ def get_validation_error_message(field: Dict[str, Any], value: str) -> Optional[
 
 
 
+_PRESERVE_UPPER_TOKENS = {
+    "TP", "HCM", "TP.HCM", "UBND", "CCCD", "CMND", "TNHH", "TNCN",
+    "QSDĐ", "QSDD", "GCN", "MST", "VNĐ", "VND", "TW", "BĐS", "BDS",
+    "VPĐKĐĐ", "VPĐK", "TX", "TT", "QL", "TL", "KP", "CLN", "ONT", "ODT",
+}
+
+
+def _smart_vietnamese_title(text: str) -> str:
+    """Title-case Vietnamese person/place names while preserving acronyms and number tokens."""
+    collapsed = " ".join((text or "").split())
+    if not collapsed:
+        return collapsed
+
+    def _cap_word(word: str) -> str:
+        # Preserve punctuation around the word (e.g. "(Tỉnh", "Long,", "TP.HCM")
+        m = re.match(r"^([^\w]*)(.*?)([^\w]*)$", word, flags=re.UNICODE)
+        if not m:
+            return word
+        lead, core, trail = m.groups()
+        if not core:
+            return word
+        upper_core = core.upper()
+        if upper_core in _PRESERVE_UPPER_TOKENS:
+            return f"{lead}{upper_core}{trail}"
+        # Handle dotted or slashed compounds like "TP.HCM" or "45/2A"
+        if "." in core:
+            parts = core.split(".")
+            if all(p.upper() in _PRESERVE_UPPER_TOKENS for p in parts if p):
+                return f"{lead}{'.'.join(p.upper() for p in parts)}{trail}"
+        if any(ch.isdigit() for ch in core):
+            return word
+        return f"{lead}{core[0].upper()}{core[1:].lower()}{trail}"
+
+    return " ".join(_cap_word(w) for w in collapsed.split(" "))
+
+
 def normalize_field_value(field: Dict[str, Any], value: str) -> str:
     """
     Chuẩn hóa giá trị trước khi lưu vào collected_data:
-    - Boolean: chuyển về 'có' hoặc 'không'
+    - Boolean: chuyển về 'có' hoặc 'không' (hỗ trợ viết tắt/gõ nhầm phổ biến)
     - Choice: chuẩn hóa về đúng tên option cấu hình khi khớp duy nhất
     - Digit_group: giữ lại chỉ chữ số
     - SĐT: xóa khoảng trắng, dấu chấm, dấu gạch ngang
-    - Tên người: xóa khoảng trắng thừa và chuẩn hóa viết hoa từng từ
+    - Tên người & địa danh hành chính: tự viết hoa chuẩn Title Case tiếng Việt
     - String khác: giữ nguyên
     """
     if not value or value == "__SKIPPED__":
@@ -352,8 +392,16 @@ def normalize_field_value(field: Dict[str, Any], value: str) -> str:
 
     if field_type in ("boolean", "checkbox"):
         v = value.lower().strip()
-        TRUE_SET = {"có", "co", "yes", "true", "1", "x", "☑", "đúng", "rồi", "được", "đồng ý", "ok"}
-        FALSE_SET = {"không", "khong", "no", "false", "0", "☐", "sai", "chưa", "ko", "chưa có", "khong co"}
+        TRUE_SET = {
+            "có", "co", "yes", "true", "1", "x", "☑", "đúng", "dung", "đúng rồi", "dung roi",
+            "rồi", "roi", "r", "được", "duoc", "đc", "dc", "đồng ý", "dong y", "ok",
+            "vâng", "vang", "dạ", "da", "dạ có", "da co", "phải", "phai", "uh", "ừ",
+        }
+        FALSE_SET = {
+            "không", "khong", "no", "false", "0", "☐", "sai", "chưa", "chua", "ko", "k",
+            "kh", "khg", "hk", "kg", "kô", "khoog", "khôg", "hông", "hong",
+            "chưa có", "chua co", "không có", "khong co", "ko có", "ko co", "k có", "k co",
+        }
         if v in TRUE_SET:
             return "có"
         if v in FALSE_SET:
@@ -380,16 +428,25 @@ def normalize_field_value(field: Dict[str, Any], value: str) -> str:
         return value
 
     if field_type == "string":
-        normalized_name = _normalize_no_diacritic(str(field.get("name") or "")).lower()
-        is_person_name = bool(re.search(
-            r"\b(ho\s*(va\s*)?ten|ten\s+(nguoi|chu|ca\s*nhan|vo|chong|dai\s*dien))\b",
-            normalized_name,
-        ))
-        if is_person_name:
-            # str.title handles Vietnamese diacritics and fixes accidental
-            # all-caps words such as "Nguyễn Văn AN" without touching email,
-            # identifiers, addresses or organization names.
-            return " ".join(value.split()).title()
+        normalized_name = _normalize_no_diacritic(str(field.get("name") or "")).lower().strip()
+        is_person_name = bool(
+            re.fullmatch(r"(?:\[\d+(?:\.\d+)*\]\s*)?ten", normalized_name)
+            or re.search(
+                r"\b(ho\s*(va\s*)?ten|ten\s+(nguoi|chu|ca\s*nhan|vo|chong|dai\s*dien)|nguoi\s+nop\s+thue|chu\s+du\s+an)\b",
+                normalized_name,
+            )
+        ) and not any(ex in normalized_name for ex in ("ma so thue", "mst", "dia chi", "dien thoai", "cccd", "cmnd"))
+        is_place_name = (
+            not is_person_name
+            and "@" not in value
+            and bool(re.search(
+                r"\b(phuong|xa|thi\s*tran|quan|huyen|thi\s*xa|tinh|thanh\s*pho|ap|thon|khom|duong|pho|dia\s*chi|noi\s*viet)\b",
+                normalized_name,
+            ))
+            and not any(ex in normalized_name for ex in ("thoi diem", "ngay", "dien tich", "loai dat", "muc dich"))
+        )
+        if is_person_name or is_place_name:
+            return _smart_vietnamese_title(value)
 
     return value
 

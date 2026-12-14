@@ -162,13 +162,17 @@ def is_boolean_like_field(field: dict) -> bool:
     return any(marker in cleaned_name for marker in _LEGACY_BOOL_NAME_MARKERS)
 
 
-_EXACT_SKIP_TOKENS = {"k", "ko", "khong", "không", "chua", "chưa", "no", "none", "skip"}
+_EXACT_SKIP_TOKENS = {
+    "k", "ko", "kh", "khg", "hk", "kg", "kô", "khoog", "khôg", "hông", "hong",
+    "khong", "không", "chua", "chưa", "no", "none", "skip",
+}
 _MULTIWORD_SKIP_RE = re.compile(
     r"\b(?:"
-    r"chua\s+biet|chưa\s+biết|khong\s+biet|không\s+biết|ko\s+biet|k\s+biet|"
-    r"chua\s+ro|chưa\s+rõ|khong\s+ro|không\s+rõ|ko\s+ro|k\s+ro|"
+    r"chua\s+biet|chưa\s+biết|khong\s+biet|không\s+biết|ko\s+biet|ko\s+biết|k\s+biet|k\s+biết|"
+    r"chua\s+ro|chưa\s+rõ|khong\s+ro|không\s+rõ|ko\s+ro|ko\s+rõ|k\s+ro|k\s+rõ|"
     r"bo\s+qua|bỏ\s+qua|de\s+trong|để\s+trống|chua\s+co|chưa\s+có|"
-    r"khong\s+co|không\s+có|ko\s+co|k\s+co|khong\s+can|không\s+cần|"
+    r"khong\s+co|không\s+có|ko\s+co|ko\s+có|k\s+co|k\s+có|khg\s+co|khg\s+có|"
+    r"khong\s+can|không\s+cần|ko\s+can|ko\s+cần|"
     r"de\s+sau|để\s+sau|chua\s+tinh|chưa\s+tính|chua\s+xac\s+dinh|chưa\s+xác\s+định"
     r")\b",
     re.IGNORECASE | re.UNICODE,
@@ -199,13 +203,57 @@ def is_explicit_skip_reply(text: str) -> bool:
     return False
 
 
+_AMBIGUOUS_REPEATED_FIELD_NAMES = {
+    "họ và tên", "họ tên", "tên", "ngày cấp", "nơi cấp", "địa chỉ",
+    "điện thoại", "số điện thoại", "email", "mã số thuế", "ngày", "tháng", "năm",
+    "diện tích", "số nhà", "đường/phố", "tổ/thôn", "phường/xã", "phường/xã/thị trấn",
+    "quận/huyện", "tỉnh/thành phố",
+}
+
+
+def _clean_question_label(raw_name: str, is_opt: bool = False) -> tuple[str, str]:
+    """Clean raw field label for natural conversational questions.
+
+    Returns (core_label, trailing_note) without trailing spaces, numbering prefixes
+    like '[01]' / '1.1.' / '+ ', or redundant '(nếu có)' when already optional.
+    """
+    text = " ".join((raw_name or "").split()).strip()
+    # Strip mechanical numbering prefixes: "[01] ", "1.2.3. ", "a) ", "+ ", "; "
+    text = re.sub(r"^(?:\[\d+(?:\.\d+)*\]|\d+(?:\.\d+)+\.?|[a-z]\)|[+;])\s*", "", text, flags=re.IGNORECASE).strip()
+    text = re.sub(r"\s*:\s*$", "", text).strip()
+
+    note = ""
+    m_paren = re.search(r"\s*\(([^()]{2,120})\)\s*$", text)
+    if m_paren:
+        paren_inner = m_paren.group(1).strip()
+        core_candidate = text[: m_paren.start()].strip(" :-")
+        if core_candidate:
+            text = core_candidate
+            if not (is_opt and paren_inner.lower() in {"nếu có", "neu co", "tùy chọn", "tuy chon"}):
+                note = paren_inner
+    return text or raw_name.strip(), note
+
+
+def _format_choice_options_list(options: list[str]) -> str:
+    """Format choice options cleanly as numbered items so citizens can reply by number or name."""
+    lines = [f"{idx}. **{opt}**" for idx, opt in enumerate(options, start=1)]
+    return "\n" + "\n".join(lines) + "\n*(Bạn chỉ cần gõ số thứ tự hoặc tên phương án phù hợp nhé)*"
+
+
 def build_polished_question(field: dict, is_first: bool = False) -> str:
     from backend.app.rag.agent import get_friendly_name
-    field_name = get_friendly_name(field)
-    fn_lower = field_name.strip().lower()
+    from backend.app.core.form_flow import is_internal_group_label
+
+    raw_field_name = get_friendly_name(field).strip()
+    is_opt = not field.get("required")
+    core_label, paren_note = _clean_question_label(raw_field_name, is_opt=is_opt)
+    fn_lower = core_label.lower()
 
     if field.get("is_virtual") or str(field.get("key", "")).startswith("section_condition_"):
         reply = str(field.get("name") or field.get("description") or "bạn vui lòng cho biết phương án phù hợp nhé?").strip()
+        reply = re.sub(r"\s+", " ", reply)
+        if re.fullmatch(r"bạn có\s+không\??", reply.lower()):
+            reply = "Bạn có thông tin cho phần này không ạ?"
         if not reply.endswith("?") and not reply.endswith(":"):
             reply += "?"
         vtype = str(field.get("type") or "").lower()
@@ -217,7 +265,7 @@ def build_polished_question(field: dict, is_first: bool = False) -> str:
                 reply_cf = reply.casefold()
                 mentioned = sum(1 for o in opts if o.casefold() in reply_cf)
                 if mentioned < len(opts):
-                    reply = f"{reply}\n*(Các phương án: {' | '.join(opts)})*"
+                    reply = f"{reply}{_format_choice_options_list(opts)}"
         if is_first:
             return reply[0].lower() + reply[1:] if len(reply) > 1 else reply
         return reply[0].upper() + reply[1:] if len(reply) > 1 else reply
@@ -239,36 +287,67 @@ def build_polished_question(field: dict, is_first: bool = False) -> str:
         elif any(k in fn_lower for k in ["bổ sung"]):
             q = "đây là **hồ sơ kê khai bổ sung** có phải không ạ? *(Có / Không)*"
         elif fn_lower.startswith(("có", "phải", "được", "đồng ý")):
-            q = f"bạn cho biết: **{field_name}**? *(Có / Không)*"
+            q = f"bạn cho biết: **{core_label}**? *(Có / Không)*"
         else:
-            q = f"trường hợp của bạn có phải là **{field_name}** không ạ? *(Có / Không)*"
+            q = f"trường hợp của bạn có phải là **{core_label}** không ạ? *(Có / Không)*"
 
         if not is_first:
             q = q[0].upper() + q[1:]
         return q
 
-    # 2. Các trường thông thường (tuyệt đối không ghép tên nhóm nội bộ như "Nhóm logic" vào câu hỏi)
-    is_opt = not field.get("required")
-    opt_suffix = " *(nếu chưa rõ hoặc không có, bạn có thể bỏ qua)*" if is_opt else ""
+    # 2. Các trường thông thường — ưu tiên đúng loại dữ liệu, có ngữ cảnh nhóm logic tự nhiên (không lộ tên nội bộ)
+    raw_sec = str(field.get("section_name") or field.get("condition_group_name") or "").strip()
+    sec_context = ""
+    if raw_sec and not is_internal_group_label(raw_sec):
+        norm_core = re.sub(r"\s+", " ", fn_lower)
+        if norm_core in _AMBIGUOUS_REPEATED_FIELD_NAMES and raw_sec.lower() not in fn_lower:
+            sec_context = f" *(mục {raw_sec})*"
 
+    note_suffix = f" *({paren_note})*" if paren_note else ""
+    bold_label = f"**{core_label}**{note_suffix}{sec_context}"
+    opt_suffix = " *(nếu không có hoặc chưa rõ, bạn có thể bỏ qua)*" if is_opt else ""
+
+    # Thứ tự kiểm tra chặt chẽ để tránh khớp nhầm (VD: MST trước Người nộp thuế; Ngày sinh trước Năm; ranh giới từ cho tổ/thôn)
     if any(k in fn_lower for k in ["lần thứ", "lan thu"]):
-        q = f"**{field_name}** là lần thứ mấy ạ? (ví dụ: 1, 2...){opt_suffix}"
-    elif any(k in fn_lower for k in ["họ và tên", "họ tên", "tên người", "người nộp thuế", "người sử dụng"]):
-        q = f"bạn vui lòng cho biết **{field_name}** là ai ạ?"
+        q = f"hồ sơ này là **{core_label}** mấy ạ? *(ví dụ: 1, 2...)*{opt_suffix}"
+    elif any(k in fn_lower for k in ["mã số thuế", "mst"]):
+        q = f"bạn vui lòng cho biết {bold_label} là bao nhiêu ạ?{opt_suffix}"
+    elif any(k in fn_lower for k in ["cccd", "cmnd", "căn cước", "giấy tờ nhân thân", "số định danh", "hộ chiếu"]):
+        cccd_hint = " *(đủ 12 chữ số)*" if ("cccd" in fn_lower or "giấy tờ nhân thân" in fn_lower) and "hộ chiếu" not in fn_lower else ""
+        q = f"cho tôi xin {bold_label} nhé?{cccd_hint}{opt_suffix}"
+    elif any(k in fn_lower for k in ["điện thoại", "sđt", "phone", "fax"]):
+        q = f"cho tôi xin số {bold_label} nhé?{opt_suffix}"
+    elif any(k in fn_lower for k in ["email", "hộp thư", "thư điện tử"]):
+        q = f"bạn có **{core_label}**{sec_context} không ạ? *(ví dụ: ten@gmail.com; nếu không có có thể bỏ qua)*"
+    elif any(k in fn_lower for k in ["ngày", "thời điểm", "tháng"]) and not fn_lower.startswith("kỳ tính thuế"):
+        q = f"{bold_label} là ngày nào *(ngày/tháng/năm)* ạ?{opt_suffix}"
     elif fn_lower.startswith("kỳ tính thuế") or "năm" in fn_lower:
-        q = f"**{field_name}** là năm nào ạ?{opt_suffix}"
-    elif any(k in fn_lower for k in ["ngày", "thời điểm", "tháng"]):
-        q = f"**{field_name}** là ngày nào (ngày/tháng/năm) ạ?{opt_suffix}"
-    elif any(k in fn_lower for k in ["diện tích", "hạn mức", "số tiền", "giá", "chi phí", "tỷ lệ", "hệ số"]):
-        q = f"**{field_name}** là bao nhiêu ạ?{opt_suffix}"
-    elif any(k in fn_lower for k in ["số nhà", "đường", "tổ", "thôn", "ngõ", "hẻm"]):
-        q = f"bạn cho biết **{field_name}** là gì ạ? *(nếu không có có thể bỏ qua)*"
-    elif any(k in fn_lower for k in ["phường", "xã", "quận", "huyện", "tỉnh", "thành phố", "nơi cấp", "địa chỉ"]):
-        q = f"**{field_name}** là ở đâu ạ?{opt_suffix}"
-    elif any(k in fn_lower for k in ["số điện thoại", "điện thoại", "sđt", "số cccd", "số cmnd", "mã số thuế", "mst", "số giấy chứng nhận", "thửa đất số", "tờ bản đồ số"]):
-        q = f"cho tôi xin thông tin **{field_name}** nhé?{opt_suffix}"
+        q = f"{bold_label} là năm nào ạ?{opt_suffix}"
+    elif any(k in fn_lower for k in ["họ và tên", "họ tên", "tên người", "tên tổ chức", "người nộp thuế", "người sử dụng", "đại lý thuế", "chủ dự án"]) and not any(ex in fn_lower for ex in ["hợp đồng", "địa chỉ"]):
+        q = f"bạn vui lòng cho biết {bold_label} là ai / đơn vị nào ạ?{opt_suffix}"
+    elif any(k in fn_lower for k in ["diện tích"]):
+        unit_hint = "" if ("m2" in fn_lower or "m²" in fn_lower) else " *(m²)*"
+        q = f"{bold_label} là bao nhiêu{unit_hint} ạ?{opt_suffix}"
+    elif any(k in fn_lower for k in ["giá trị", "giá chuyển nhượng", "số tiền", "đơn giá", "thu nhập", "chi phí"]):
+        q = f"{bold_label} là bao nhiêu *(VNĐ)* ạ?{opt_suffix}"
+    elif any(k in fn_lower for k in ["hạn mức", "tỷ lệ", "hệ số"]):
+        q = f"{bold_label} là bao nhiêu ạ?{opt_suffix}"
+    elif any(k in fn_lower for k in ["thửa đất số", "số thửa", "tờ bản đồ"]):
+        q = f"{bold_label} là số mấy ạ?{opt_suffix}"
+    elif any(k in fn_lower for k in ["số tầng"]):
+        q = f"{bold_label} là bao nhiêu tầng ạ?{opt_suffix}"
+    elif any(k in fn_lower for k in ["số giấy chứng nhận", "số hợp đồng", "hợp đồng đại lý thuế"]):
+        q = f"bạn cho biết {bold_label} nhé?{opt_suffix}"
+    elif re.search(r"(?:^|[\s/,])(?:số\s*nhà|tòa\s*nhà|toà\s*nhà|ngõ|hẻm|đường|phố|tổ|thôn|ấp|xóm|khóm)(?:$|[\s/,])", fn_lower) and "địa chỉ" not in fn_lower and "thành phố" not in fn_lower:
+        q = f"bạn cho biết {bold_label} là gì ạ? *(nếu không có bạn có thể bỏ qua)*"
+    elif any(k in fn_lower for k in ["nơi cấp", "nơi lập", "cơ quan", "nơi tiếp nhận"]):
+        q = f"{bold_label} là cơ quan / đơn vị nào ạ?{opt_suffix}"
+    elif any(k in fn_lower for k in ["phường", "xã", "quận", "huyện", "tỉnh", "thành phố", "địa chỉ", "nơi viết"]):
+        q = f"{bold_label} là ở đâu ạ?{opt_suffix}"
+    elif any(k in fn_lower for k in ["loại đất", "mục đích", "nguồn gốc", "kết cấu", "cấp nhà", "loại nhà", "hạng nhà", "nội dung biến động"]):
+        q = f"bạn cho biết {bold_label} là gì ạ?{opt_suffix}"
     else:
-        q = f"bạn cho biết thông tin **{field_name}** nhé?{opt_suffix}"
+        q = f"bạn vui lòng cho biết {bold_label} nhé?{opt_suffix}"
 
     if not is_first:
         q = q[0].upper() + q[1:]
@@ -892,7 +971,7 @@ Yêu cầu:
                 elif not is_digression_reply and str(asked_field.get("type") or "").lower() == "choice":
                     opts = [str(o).strip() for o in (asked_field.get("options") or []) if str(o).strip()]
                     if opts and sum(1 for o in opts if o.casefold() in result.assistant_reply.casefold()) < len(opts):
-                        result.assistant_reply = f"{result.assistant_reply}\n*(Các phương án: {' | '.join(opts)})*"
+                        result.assistant_reply = f"{result.assistant_reply}{_format_choice_options_list(opts)}"
                 result.assistant_reply, flow_state["introduced_groups"] = prepend_group_introduction(
                     active_form.fields or [], result.next_field_key,
                     result.assistant_reply, flow_state.get("introduced_groups", []),

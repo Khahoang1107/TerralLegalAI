@@ -12,8 +12,17 @@ from typing import Any, Dict, Iterable, List, MutableMapping, Tuple
 
 
 SKIPPED = "__SKIPPED__"
-_TRUE_VALUES = {"có", "co", "yes", "true", "1", "x", "☑", "đúng", "rồi", "được", "ok"}
-_FALSE_VALUES = {"không", "khong", "no", "false", "0", "☐", "sai", "chưa", "ko", "bỏ qua", "bo qua", "không có", "khong co"}
+_TRUE_VALUES = {
+    "có", "co", "yes", "true", "1", "x", "☑", "đúng", "dung", "đúng rồi", "dung roi",
+    "rồi", "roi", "r", "được", "duoc", "đc", "dc", "ok", "vâng", "vang",
+    "dạ", "da", "dạ có", "da co", "phải", "phai", "đồng ý", "dong y", "uh", "ừ",
+}
+_FALSE_VALUES = {
+    "không", "khong", "no", "false", "0", "☐", "sai", "chưa", "chua", "ko", "k",
+    "kh", "khg", "hk", "kg", "kô", "khoog", "khôg", "hông", "hong",
+    "bỏ qua", "bo qua", "không có", "khong co", "ko có", "ko co", "k có", "k co",
+    "chưa có", "chua co", "khg có", "khg co",
+}
 _LABEL_RE = re.compile(r"\[(\d+(?:\.\d+)*)\]")
 _FORMULA_REF_RE = re.compile(r"\[([^\[\]]+)\]")
 
@@ -524,8 +533,14 @@ def prepend_group_introduction(fields, candidate_key, reply, introduced_groups):
     ):
         return reply, introduced
     group = field.get("section_id")
+    if not group or str(group) in introduced:
+        return reply, introduced
     introduction = str(field.get("question_group") or "").strip()
-    if not group or not introduction or str(group) in introduced:
+    if not introduction:
+        sec_name = str(field.get("section_name") or "").strip()
+        if sec_name and not is_internal_group_label(sec_name):
+            introduction = f"📌 **Phần {sec_name}:**"
+    if not introduction:
         return reply, introduced
     # The backend owns the introduction; avoid doubling it if an older agent
     # happens to include the exact configured text already.

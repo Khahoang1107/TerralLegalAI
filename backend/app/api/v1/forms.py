@@ -3,6 +3,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from typing import List, Dict, Any, Optional
 import json
+import io
 import logging
 import asyncio
 import os
@@ -242,6 +243,51 @@ Lưu ý:
         import logging
         logging.getLogger(__name__).error(f"Lỗi khi dự đoán nhãn bằng Gemini: {e}")
         return {}
+
+
+def _deduplicate_docx_zip(path: str) -> None:
+    """Remove duplicate ZIP entries (e.g. duplicate docProps/core.xml from docxtpl)
+    that cause LibreOffice Writer to fail with 'Error: source file could not be loaded'.
+    """
+    try:
+        with zipfile.ZipFile(path, "r") as zin:
+            names = zin.namelist()
+            if len(names) == len(set(names)):
+                return
+            entries: Dict[str, bytes] = {}
+            for item in zin.infolist():
+                entries[item.filename] = zin.read(item.filename)
+        tmp_path = f"{path}.dedup.tmp"
+        with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zout:
+            for fname, data in entries.items():
+                zout.writestr(fname, data)
+        os.replace(tmp_path, path)
+    except Exception as exc:
+        logger.warning(f"Failed to deduplicate DOCX zip {path}: {exc}")
+
+
+def _deduplicate_docx_stream(stream: io.BytesIO) -> io.BytesIO:
+    """In-memory variant of _deduplicate_docx_zip for StreamingResponse DOCX exports."""
+    try:
+        stream.seek(0)
+        with zipfile.ZipFile(stream, "r") as zin:
+            names = zin.namelist()
+            if len(names) == len(set(names)):
+                stream.seek(0)
+                return stream
+            entries: Dict[str, bytes] = {}
+            for item in zin.infolist():
+                entries[item.filename] = zin.read(item.filename)
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+            for fname, data in entries.items():
+                zout.writestr(fname, data)
+        out.seek(0)
+        return out
+    except Exception as exc:
+        logger.warning(f"Failed to deduplicate DOCX stream: {exc}")
+        stream.seek(0)
+        return stream
 
 
 def _cleanup_export_file(path: str) -> None:
@@ -1405,7 +1451,7 @@ async def generate_form(
         
         file_stream = io.BytesIO()
         doc.save(file_stream)
-        file_stream.seek(0)
+        file_stream = _deduplicate_docx_stream(file_stream)
         
         clean_form_name = form.name or "Bieu_mau"
         safe_ascii = re.sub(r'[^\w\-.]', '_', unicodedata.normalize('NFKD', clean_form_name).encode('ASCII', 'ignore').decode('ASCII')).strip('_') or "bieu_mau"
@@ -1555,6 +1601,7 @@ async def export_form(
         
         output_docx = os.path.join(temp_dir, f"{temp_id}.docx")
         doc.save(output_docx)
+        _deduplicate_docx_zip(output_docx)
         
         submission = FormSubmission(
             form_id=form_id,
@@ -1674,6 +1721,7 @@ async def preview_pdf_form(
             doc.render(preview_data)
             _populate_table_data(doc, payload, form)
             doc.save(output_docx)
+            _deduplicate_docx_zip(output_docx)
         # Convert sang PDF bằng LibreOffice
         try:
             subprocess.run([
