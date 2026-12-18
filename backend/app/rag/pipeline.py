@@ -340,6 +340,9 @@ class RAGPipeline:
             confidence,
         )
 
+        is_not_found = self._is_not_found_answer(llm_response)
+        is_fallback_resp = bool(confidence <= 0.55 and is_not_found)
+
         return RAGResponse(
             answer=llm_response,
             citations=citations,
@@ -348,8 +351,27 @@ class RAGPipeline:
             intent=intent,
             procedure_type=procedure_filter or self._detect_procedure(top_chunks),
             latency_ms=latency_ms,
-            is_fallback=False,
+            is_fallback=is_fallback_resp,
         )
+
+    @staticmethod
+    def _is_not_found_answer(answer: str) -> bool:
+        """Detect when the LLM explicitly states it could not find the requested info in the corpus."""
+        low = (answer or "").lower()
+        markers = (
+            "chưa tìm thấy thông tin",
+            "không tìm thấy thông tin",
+            "không có thông tin",
+            "chưa có thông tin",
+            "chưa có dữ liệu",
+            "không nằm trong phạm vi",
+            "không được quy định trong tài liệu",
+            "không có hướng dẫn chi tiết",
+            "chưa có hướng dẫn chi tiết",
+            "tài liệu hiện có không đề cập",
+            "không tìm thấy quy định",
+        )
+        return any(m in low for m in markers)
 
     # ─── Intent Classifier (LLM-based) ──────────────────────────────────────
     _INTENT_CLASSIFIER_PROMPT = """Bạn là chuyên gia phân tích câu hỏi về thủ tục hành chính đất đai Việt Nam.

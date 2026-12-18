@@ -6,6 +6,7 @@ POST /api/v1/messages/{id}/feedback — Gửi feedback 👍/👎
 import logging
 import json
 import re
+from datetime import datetime
 from typing import Callable, Optional
 from pydantic import BaseModel, Field
 from fastapi import APIRouter, HTTPException, Depends, Request
@@ -428,6 +429,7 @@ async def _execute_chat(
                 intent="out_of_scope",
             )
             db.add(assistant_msg)
+            conv_record.updated_at = datetime.utcnow()
             await db.commit()
             return ChatResponse(
                 answer=answer_text,
@@ -464,6 +466,7 @@ async def _execute_chat(
                 intent="cancel_task",
             )
             db.add(assistant_msg)
+            conv_record.updated_at = datetime.utcnow()
             await db.commit()
             return ChatResponse(
                 answer=answer_text,
@@ -530,6 +533,7 @@ async def _execute_chat(
                         intent="form_filling",
                     )
                     db.add(assistant_msg)
+                    conv_record.updated_at = datetime.utcnow()
                     await db.commit()
 
                     return ChatResponse(
@@ -1114,6 +1118,7 @@ Yêu cầu:
             is_fallback=is_fallback,
         )
         db.add(assistant_msg)
+        conv_record.updated_at = datetime.utcnow()
         await db.commit()
 
         return ChatResponse(

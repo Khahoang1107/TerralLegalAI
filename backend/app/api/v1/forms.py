@@ -1621,7 +1621,10 @@ async def export_form(
                     os.path.abspath(output_docx)
                 ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except FileNotFoundError:
+                _cleanup_export_file(output_docx)
                 raise HTTPException(status_code=500, detail="Không tìm thấy LibreOffice. Vui lòng cài đặt LibreOffice hoặc chạy qua Docker để dùng tính năng xuất PDF.")
+            finally:
+                _cleanup_export_file(output_docx)
             if os.path.exists(output_pdf):
                 _overlay_form_controls(
                     output_pdf,
@@ -1631,6 +1634,7 @@ async def export_form(
                     payload=payload_dict,
                     bound_keys=bound_keys,
                 )
+                background_tasks.add_task(_cleanup_export_file, output_pdf)
                 return FileResponse(
                     output_pdf,
                     media_type="application/pdf",
@@ -1638,7 +1642,8 @@ async def export_form(
                 )
             else:
                 raise Exception("Loi tao PDF")
-                
+
+        background_tasks.add_task(_cleanup_export_file, output_docx)
         return FileResponse(
             output_docx,
             media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
