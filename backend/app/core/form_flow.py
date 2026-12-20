@@ -645,8 +645,12 @@ def build_composite_group_question(
 def _classify_address_slot(field_name: str) -> str | None:
     """Classify a Vietnamese address sub-field into a canonical slot."""
     n = (field_name or "").strip().lower()
-    if any(k in n for k in ("số nhà", "so nha", "tòa nhà", "toa nha")):
+    if any(k in n for k in ("số nhà", "so nha")):
         return "house_number"
+    if any(k in n for k in ("tòa nhà", "toà nhà", "toa nha")):
+        return "building"
+    if any(k in n for k in ("ngõ", "ngo", "hẻm", "hem", "ngách")) and not any(k in n for k in ("đường", "duong", "phố", "pho")):
+        return "alley"
     if any(k in n for k in ("đường", "duong", "phố", "pho", "ngõ", "ngo", "hẻm", "hem")) and "khu phố" not in n and "thành phố" not in n:
         return "street"
     if any(k in n for k in ("ấp", "thôn", "khóm", "tổ", "khu phố", "bản", "buôn", "xóm", "làng")):
@@ -659,6 +663,8 @@ def _classify_address_slot(field_name: str) -> str | None:
         return "ward"
     if "thành phố" in n or "tp" in n:
         return "district_or_province"
+    if re.fullmatch(r"(?:\[\d+(?:\.\d+)*\]\s*)?(?:\d+(?:\.\d+)*\.?\s*)?(?:địa\s*chỉ|dia\s*chi)(?:\s+(?:thửa\s*đất|cư\s*trú|nhà\s*ở|bất\s*động\s*sản))?", n):
+        return "full_address"
     return None
 
 
@@ -712,7 +718,17 @@ def extract_composite_address_deterministic(
                 extracted_slots["hamlet"] = f"{extracted_slots['hamlet']}, {part}"
             else:
                 extracted_slots["hamlet"] = part
-        elif re.match(r"^(?:đường|phố|ngõ|hẻm|quốc\s*lộ|tỉnh\s*lộ|ql\.?|tl\.?)\s+", low):
+        elif re.match(r"^(?:tòa\s*nhà|toà\s*nhà|toa\s*nha|chung\s*cư|block)\s+", low):
+            if "building" in slot_to_key:
+                extracted_slots.setdefault("building", part)
+            else:
+                remaining.append(part)
+        elif re.match(r"^(?:ngõ|hẻm|ngách)\s+", low):
+            if "alley" in slot_to_key:
+                extracted_slots.setdefault("alley", part)
+            else:
+                extracted_slots.setdefault("street", part)
+        elif re.match(r"^(?:đường|phố|quốc\s*lộ|tỉnh\s*lộ|ql\.?|tl\.?)\s+", low):
             extracted_slots.setdefault("street", part)
         else:
             remaining.append(part)
@@ -745,6 +761,8 @@ def extract_composite_address_deterministic(
             remaining = remaining[:-1]
 
     result: Dict[str, str] = {}
+    if "full_address" in slot_to_key and extracted_slots:
+        result[slot_to_key["full_address"]] = " ".join(text.split()).strip(" .;-")
     for slot, val in extracted_slots.items():
         target_key = slot_to_key.get(slot)
         if not target_key and slot in ("district", "province"):
