@@ -1160,8 +1160,9 @@ export default function TestsView() {
                   <span style={{ fontSize: 12, color: "#64748b" }}>
                     Phương pháp chấm:{" "}
                     <strong style={{ color: "#166b45" }}>
-                      {selectedRun.notes?.includes('evaluation_type": "ragas')
-                        ? "RAGAS LLM Judge (Gemini)"
+                      {selectedRun.notes?.includes("Automatic evaluation: ragas") ||
+                      selectedRun.notes?.includes('evaluation_type": "ragas')
+                        ? "RAGAS LLM-Judge (Gemini)"
                         : "Heuristic Token Overlap"}
                     </strong>
                   </span>

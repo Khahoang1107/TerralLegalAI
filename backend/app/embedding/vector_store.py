@@ -168,14 +168,21 @@ class VectorStore:
         """
         # Build filter conditions
         conditions = []
-        if procedure_type:
+        if procedure_type and procedure_type != "all":
             if isinstance(procedure_type, list):
-                conditions.append(
-                    FieldCondition(key="procedure_type", match=MatchAny(any=procedure_type))
-                )
+                proc_values = [p for p in procedure_type if p]
+                if proc_values and "all" not in proc_values:
+                    proc_values = list(dict.fromkeys([*proc_values, "all"]))
+                if proc_values and proc_values != ["all"]:
+                    conditions.append(
+                        FieldCondition(key="procedure_type", match=MatchAny(any=proc_values))
+                    )
             else:
                 conditions.append(
-                    FieldCondition(key="procedure_type", match=MatchValue(value=procedure_type))
+                    FieldCondition(
+                        key="procedure_type",
+                        match=MatchAny(any=[procedure_type, "all"]),
+                    )
                 )
         if group_type:
             conditions.append(
@@ -239,9 +246,22 @@ class VectorStore:
         grows beyond a single Qdrant scroll page.
         """
         conditions = []
-        if procedure_type:
-            match = MatchAny(any=procedure_type) if isinstance(procedure_type, list) else MatchValue(value=procedure_type)
-            conditions.append(FieldCondition(key="procedure_type", match=match))
+        if procedure_type and procedure_type != "all":
+            if isinstance(procedure_type, list):
+                proc_values = [p for p in procedure_type if p]
+                if proc_values and "all" not in proc_values:
+                    proc_values = list(dict.fromkeys([*proc_values, "all"]))
+                if proc_values and proc_values != ["all"]:
+                    conditions.append(
+                        FieldCondition(key="procedure_type", match=MatchAny(any=proc_values))
+                    )
+            else:
+                conditions.append(
+                    FieldCondition(
+                        key="procedure_type",
+                        match=MatchAny(any=[procedure_type, "all"]),
+                    )
+                )
         must_not = []
         if exclude_expired:
             must_not.append(

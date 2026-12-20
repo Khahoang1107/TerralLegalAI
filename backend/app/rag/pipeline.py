@@ -985,9 +985,14 @@ Hãy tóm tắt và diễn giải lại nội dung pháp lý bằng lời dễ h
         supported = []
         for chunk in chunks:
             chunk_terms = set(_tokens(chunk.text))
-            support = len(answer_terms & chunk_terms) / max(len(answer_terms), 1)
+            overlap = len(answer_terms & chunk_terms)
+            support = overlap / max(len(answer_terms), 1)
+            # Szymkiewicz-Simpson overlap coefficient avoids unfairly penalizing
+            # a single relevant chunk when the answer synthesizes multiple chunks.
+            denom = max(min(len(answer_terms), len(chunk_terms)), 1)
+            evidence_score = min(1.0, overlap / denom)
             if support >= 0.08 or (chunk.field_type == "expert_verified" and chunk.score >= 0.85):
-                supported.append((chunk, support))
+                supported.append((chunk, evidence_score))
         # Keep one provenance item when the answer is a very short paraphrase.
         if not supported and chunks:
             supported = [(chunks[0], 0.0)]
@@ -997,9 +1002,9 @@ Hãy tóm tắt và diễn giải lại nội dung pháp lý bằng lời dễ h
                 article=c.article,
                 clause=c.clause,
                 text_snippet=self._clean_legal_snippet(c.text),
-                relevance_score=round(0.7 * c.score + 0.3 * support, 3),
+                relevance_score=round(min(1.0, 0.8 * c.score + 0.2 * evidence_score), 3),
             )
-            for c, support in supported
+            for c, evidence_score in supported
         ]
 
     def _calculate_confidence(

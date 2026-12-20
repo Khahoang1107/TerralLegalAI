@@ -115,9 +115,12 @@ class TestRunner:
         """Chạy một test case."""
         start = time.time()
         try:
+            # Match production chat behavior (agent.py passes procedure_filter=None):
+            # test_cases.procedure_group contains evaluation tags (e.g. cau_hoi_kho,
+            # thanh_phan_ho_so, da_y) rather than Qdrant document procedure_type labels.
             response = self.pipeline.query(
                 question=tc["question"],
-                procedure_filter=tc.get("procedure_group"),
+                procedure_filter=None,
             )
             latency_ms = int((time.time() - start) * 1000)
 
@@ -158,8 +161,8 @@ class TestRunner:
 
     def _token_overlap(self, answer: str, expected: str) -> float:
         """
-        Tính độ tương đồng đơn giản: token overlap (Jaccard similarity).
-        Dùng làm proxy cho answer_relevancy khi không có RAGAS.
+        Tính độ tương đồng Token F1 (harmonic mean của precision & recall)
+        dùng làm proxy cho answer_relevancy khi không dùng LLM-Judge.
         """
         if not answer or not expected:
             return 0.0
@@ -167,7 +170,7 @@ class TestRunner:
         def tokenize(text: str) -> set[str]:
             import re
             words = re.findall(r"\b\w+\b", text.lower())
-            return set(words)
+            return {w for w in words if len(w) > 1} or set(words)
 
         a_tokens = tokenize(answer)
         e_tokens = tokenize(expected)
@@ -175,9 +178,12 @@ class TestRunner:
         if not a_tokens or not e_tokens:
             return 0.0
 
-        intersection = len(a_tokens & e_tokens)
-        union = len(a_tokens | e_tokens)
-        return round(intersection / union, 3) if union > 0 else 0.0
+        shared = len(a_tokens & e_tokens)
+        if shared == 0:
+            return 0.0
+        precision = shared / len(a_tokens)
+        recall = shared / len(e_tokens)
+        return round(2 * precision * recall / (precision + recall), 3)
 
     def _coverage(self, target: str, source: str) -> float:
         """How much of a target's meaningful vocabulary is present in a source."""

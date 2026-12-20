@@ -309,6 +309,8 @@ def _run_evaluation_sync(
                 results = runner.run(test_cases)
 
                 current_notes = notes
+                per_sample_metrics: list[dict] = []
+                eval_type = "heuristic"
                 if use_ragas:
                     try:
                         from backend.app.evaluation.ragas_evaluator import RAGASEvaluator
@@ -321,11 +323,22 @@ def _run_evaluation_sync(
                             }
                             for d in results.get("details", [])
                         ]
-                        metrics = RAGASEvaluator(gemini_api_key=gemini_api_key).evaluate(samples)
+                        evaluator = RAGASEvaluator(
+                            gemini_api_key=gemini_api_key,
+                            gemini_model=gemini_model,
+                            gemini_client=getattr(active_pipeline, "gemini_client", None),
+                        )
+                        metrics = evaluator.evaluate(samples)
                         for key in ("faithfulness", "answer_relevancy", "context_precision", "context_recall"):
                             if metrics.get(key) is not None:
                                 results[key] = metrics[key]
-                        current_notes = f"{current_notes}\nAutomatic evaluation: {metrics.get('evaluation_type', 'heuristic')}".strip()
+                        per_sample_metrics = metrics.get("per_sample") or []
+                        eval_type = metrics.get("evaluation_type", "heuristic")
+                        judge_model = metrics.get("judge_model")
+                        if eval_type == "ragas" and judge_model:
+                            current_notes = f"{current_notes}\nAutomatic evaluation: ragas (Gemini LLM-Judge: {judge_model})".strip()
+                        else:
+                            current_notes = f"{current_notes}\nAutomatic evaluation: {eval_type}".strip()
                     except Exception as ragas_err:
                         logger.warning(f"RAGAS evaluation error (falling back to heuristic): {ragas_err}")
                         current_notes = f"{current_notes}\nAutomatic evaluation: heuristic (RAGAS fallback: {str(ragas_err)[:80]})".strip()
@@ -336,10 +349,19 @@ def _run_evaluation_sync(
                 run.context_precision = results.get("context_precision")
                 run.context_recall = results.get("context_recall")
                 run.total_questions = results.get("total_questions", len(test_cases))
-                run.passed_questions = results.get("passed_questions", 0)
-                run.notes = current_notes
-                for detail in results.get("details", []):
-                    score = detail.get("answer_similarity") or 0.0
+                pass_threshold = 0.70 if eval_type == "ragas" else TestRunner.PASS_THRESHOLD
+                passed_count = 0
+                for idx, detail in enumerate(results.get("details", [])):
+                    sample_score = per_sample_metrics[idx] if idx < len(per_sample_metrics) else None
+                    if sample_score is not None:
+                        score = float(sample_score.get("answer_relevancy", detail.get("answer_similarity") or 0.0))
+                        grounding = float(sample_score.get("faithfulness", detail.get("grounding_score") or 0.0))
+                    else:
+                        score = float(detail.get("answer_similarity") or 0.0)
+                        grounding = float(detail.get("grounding_score") or 0.0)
+                    is_passed = (score >= pass_threshold) and (not detail.get("is_fallback"))
+                    if is_passed:
+                        passed_count += 1
                     session.add(EvaluationCaseResult(
                         id=str(uuid.uuid4()),
                         run_id=run_id,
@@ -348,11 +370,13 @@ def _run_evaluation_sync(
                         expected_answer=detail["expected_answer"],
                         actual_answer=detail.get("actual_answer") or "",
                         answer_similarity=score,
-                        grounding_score=detail.get("grounding_score") or 0.0,
+                        grounding_score=grounding,
                         is_fallback=str(bool(detail.get("is_fallback"))).lower(),
                         retrieved_contexts=detail.get("retrieved_contexts", []),
-                        auto_status="pass" if score >= TestRunner.PASS_THRESHOLD and not detail.get("is_fallback") else "review",
+                        auto_status="pass" if is_passed else "review",
                     ))
+                run.passed_questions = passed_count
+                run.notes = current_notes
                 await session.commit()
 
                 logger.info(f"✅ Evaluation run {run_id} completed: {results}")
