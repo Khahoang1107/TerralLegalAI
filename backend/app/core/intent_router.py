@@ -64,12 +64,34 @@ def detect_explicit_chat_mode(question: str) -> ChatMode:
 def detect_out_of_scope(question: str) -> bool:
     """Kiểm tra xem câu hỏi có yêu cầu hành vi vượt quá thẩm quyền của trợ lý AI hay không (ký thay, nộp thay, phê duyệt)."""
     text = _plain(question)
-    out_patterns = (
-        "ky chung thuc", "ky so", "ky dien tu", "ky ten thay", "ky thay",
-        "nop thang ho so", "nop ho so len so", "nop thay", "nop ho",
-        "phe duyet ho so", "cap so giup", "dong dau giup",
+    raw_lower = (question or "").lower()
+
+    # Các câu hỏi tra cứu thuần túy về địa điểm / cách thức nộp hồ sơ không phải out-of-scope
+    # (VD: "Chuyển nhượng quyền sử dụng đất nộp hồ sơ ở đâu?")
+    if re.search(r"\b(o dau|tai dau|can gi|can nhung gi|nhu the nao|ra sao|bao lau|mat bao lau)\b", text):
+        if not re.search(r"\b(giup|thay|ky ten|ky so|ky dien tu|ky chung thuc|dong dau|phe duyet|cap so)\b", text):
+            return False
+
+    out_regexes = (
+        r"\bky\s+chung\s+thuc\b",
+        r"\bky\s+so\b",
+        r"\bky\s+dien\s+tu\b",
+        r"\bky\s+(?:ten\s+)?(?:thay|giup|ho)\b",
+        r"\bky\s+ten\b.{0,25}\b(?:giup|thay)\b",
+        r"\bnop\s+thang\s+ho\s+so\b",
+        r"\bnop\s+ho\s+so\s+len\s+so\b",
+        r"\bnop\s+ho\s+so\s+(?:giup|thay|ho)\b",
+        r"\bnop\s+(?:thay|giup)\b",
+        r"\bnop\s+ho\b(?!\s+so\b)",
+        r"\bphe\s+duyet\s+ho\s+so\b",
+        r"\bcap\s+so\s+(?:giup|thay)\b",
+        r"\bdong\s+dau\s+(?:giup|thay)\b",
     )
-    return any(p in text for p in out_patterns)
+    if any(re.search(pat, text) for pat in out_regexes):
+        return True
+    if "nộp hộ" in raw_lower or "ký hộ" in raw_lower:
+        return True
+    return False
 
 
 def match_form_intent(question: str, available_forms: list) -> any:

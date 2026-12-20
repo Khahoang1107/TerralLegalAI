@@ -440,10 +440,13 @@ def normalize_field_value(field: Dict[str, Any], value: str) -> str:
             not is_person_name
             and "@" not in value
             and bool(re.search(
-                r"\b(phuong|xa|thi\s*tran|quan|huyen|thi\s*xa|tinh|thanh\s*pho|ap|thon|khom|duong|pho|dia\s*chi|noi\s*viet)\b",
+                r"\b(phuong|xa|thi\s*tran|(?<!lien\s)(?<!co\s)quan|huyen|thi\s*xa|tinh|thanh\s*pho|ap|thon|khom|duong|pho|dia\s*chi|noi\s*viet)\b",
                 normalized_name,
             ))
-            and not any(ex in normalized_name for ex in ("thoi diem", "ngay", "dien tich", "loai dat", "muc dich"))
+            and not any(
+                ex in normalized_name
+                for ex in ("thoi diem", "ngay", "dien tich", "loai dat", "muc dich", "giay to", "lien quan", "co quan", "noi dung")
+            )
         )
         if is_person_name or is_place_name:
             return _smart_vietnamese_title(value)
