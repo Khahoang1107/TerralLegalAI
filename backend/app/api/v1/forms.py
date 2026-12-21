@@ -665,7 +665,8 @@ def _build_render_context(
                     and not is_cccd_note
                     and any(k in fname for k in ("người nộp thuế", "đại lý"))
                 )
-                if (_tvar == fkey or _label == _f.get("name")) and (
+                key_matches = (_tvar == fkey) if _tvar in _tvar_to_field else (_label == _f.get("name"))
+                if key_matches and (
                     ftype == "digit_group" or is_legacy_mst_box
                 ):
                     is_digit_box = True
