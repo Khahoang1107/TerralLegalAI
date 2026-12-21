@@ -635,6 +635,10 @@ def _build_render_context(
         _label = _tvar_to_label.get(_tvar, _tvar)
         _val = normalized.get(_tvar) or normalized.get(_label) or ''
 
+        has_explicit_digit_groups = any(
+            isinstance(_f, dict) and _f.get("type") == "digit_group"
+            for _f in fields_list
+        )
         is_digit_box = False
         for _f in fields_list:
             if isinstance(_f, dict):
@@ -642,8 +646,14 @@ def _build_render_context(
                 fname = (_f.get("name", "") or "").lower()
                 ftype = _f.get("type", "")
                 is_cccd_note = any(ex in fname for ex in ("cmnd", "cccd", "hộ chiếu", "chưa có mã số thuế", "chưa có mst"))
+                is_legacy_mst_box = (
+                    not has_explicit_digit_groups
+                    and "mã số thuế" in fname
+                    and not is_cccd_note
+                    and any(k in fname for k in ("người nộp thuế", "đại lý"))
+                )
                 if (_tvar == fkey or _label == _f.get("name")) and (
-                    ftype == "digit_group" or ("mã số thuế" in fname and not is_cccd_note)
+                    ftype == "digit_group" or is_legacy_mst_box
                 ):
                     is_digit_box = True
                     break
