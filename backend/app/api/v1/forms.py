@@ -1061,8 +1061,14 @@ def _overlay_form_controls(
                     # page (e.g. [18] Thửa duy nhất moving from Page 1 to Page 2), locate the
                     # field's label text across adjacent pages and snap to the unclaimed PDF
                     # checkbox on that same line.
-                    raw_label = re.sub(r"^\[\d+(?:\.\d+)*\]\s*", "", str(field.get("name") or "")).strip()
-                    search_terms = [t for t in [raw_label] if len(t) >= 5]
+                    full_label = str(field.get("name") or "").strip()
+                    raw_label = re.sub(r"^\[\d+(?:\.\d+)*\]\s*", "", full_label).strip()
+                    m_code = re.match(r"^(\[\d+(?:\.\d+)*\])", full_label)
+                    search_terms = []
+                    if m_code:
+                        search_terms.append(m_code.group(1))
+                    if len(raw_label) >= 5:
+                        search_terms.append(raw_label)
                     if "thửa duy nhất" in raw_label.lower():
                         search_terms.append("thửa đất duy nhất")
                     for cand_p in [p_idx, p_idx + 1, p_idx - 1]:
