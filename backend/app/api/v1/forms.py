@@ -604,8 +604,11 @@ def _build_render_context(
     normalized = prepare_render_payload(form, payload)
 
     _var_pat = _re.compile(r'\{\{\s*(\w+)\s*\}\}')
+    _tc_pat = _re.compile(r'<w:tc\b[^>]*>.*?</w:tc>', _re.DOTALL)
+    _xml_tag_pat = _re.compile(r'<[^>]+>')
     _SKIP = {'True', 'False', 'None', 'loop', 'range', 'lipsum'}
     template_vars: set = set()
+    pure_table_cell_vars: set = set()
     try:
         with _ZipFile(bound_template_stream(template_path, form.mapping or {}, form.fields or [])) as _zf:
             for _zname in _zf.namelist():
@@ -615,17 +618,26 @@ def _build_render_context(
                         _v = _m.group(1)
                         if not _v.startswith('_') and _v not in _SKIP:
                             template_vars.add(_v)
+                    if _zname == 'word/document.xml':
+                        for _tc_m in _tc_pat.finditer(_xml):
+                            _plain = _xml_tag_pat.sub('', _tc_m.group(0)).strip()
+                            _full_m = _re.fullmatch(r'\{\{\s*(\w+)\s*\}\}', _plain)
+                            if _full_m:
+                                pure_table_cell_vars.add(_full_m.group(1))
     except Exception:
         pass
 
     fields_list = form.fields or []
     _tvar_to_label: dict = {}
+    _tvar_to_field: dict = {}
     _friendly_to_tvar: dict = {}
     for _f in fields_list:
         _fkey = _f.get('key', '') if isinstance(_f, dict) else getattr(_f, 'key', '')
         _fname = _f.get('name', '') if isinstance(_f, dict) else getattr(_f, 'name', '')
         if _fkey:
             _tvar_to_label[_fkey] = _fname or _fkey
+            if isinstance(_f, dict):
+                _tvar_to_field[_fkey] = _f
         if _fname and _fkey and _fkey != _fname:
             _friendly_to_tvar[_fname] = _fkey
 
@@ -633,6 +645,7 @@ def _build_render_context(
 
     for _tvar in template_vars:
         _label = _tvar_to_label.get(_tvar, _tvar)
+        _fmeta = _tvar_to_field.get(_tvar)
         _val = normalized.get(_tvar) or normalized.get(_label) or ''
 
         has_explicit_digit_groups = any(
@@ -660,11 +673,15 @@ def _build_render_context(
 
         if is_digit_box and not is_docx_export and mode != "template":
             context_data[_tvar] = " "
+        elif _fmeta and _fmeta.get("type") == "boolean" and mode != "template":
+            context_data[_tvar] = "X" if _evaluate_checkbox_value(_fmeta, normalized) else "□"
         elif _val not in ('', None, False):
             context_data[_tvar] = _val
         else:
             if mode == "template":
                 context_data[_tvar] = f"[[ {_label} ]]"
+            elif _tvar in pure_table_cell_vars:
+                context_data[_tvar] = ""
             else:
                 context_data[_tvar] = "............"
 
@@ -1031,8 +1048,12 @@ def _overlay_form_controls(
             is_checked = _evaluate_checkbox_value(field, payload)
             zones = [z for z in (field.get("visual_zones") or []) if isinstance(z, dict) and z.get("page")]
             if not zones:
-                legacy_cb_values.append(is_checked)
+                if not (bound_keys and str(field.get("key") or "") in bound_keys):
+                    legacy_cb_values.append(is_checked)
                 continue
+            full_label = str(field.get("name") or "").strip()
+            raw_label = re.sub(r"^\[\d+(?:\.\d+)*\]\s*", "", full_label).strip()
+            m_code = re.match(r"^(\[\d+(?:\.\d+)*\])", full_label)
             for z in zones:
                 p_idx = int(z.get("page", 1)) - 1
                 if p_idx < 0 or p_idx >= len(pdf):
@@ -1043,27 +1064,54 @@ def _overlay_form_controls(
                 zh = max(8.0, float(z.get("height", 12)))
                 zcx, zcy = zx + zw / 2.0, zy + zh / 2.0
 
-                # Snap to nearest detected PDF square/glyph within ±22pt on the same page
                 best_idx = None
-                best_dist = 22.0
-                for idx_t, (tp, _, tbox, _) in enumerate(deduplicated_targets):
-                    if tp != p_idx or idx_t in claimed_cb_indices:
-                        continue
-                    tcx = (tbox.x0 + tbox.x1) / 2.0
-                    tcy = (tbox.y0 + tbox.y1) / 2.0
-                    dist = ((tcx - zcx) ** 2 + (tcy - zcy) ** 2) ** 0.5
-                    if dist < best_dist:
-                        best_dist = dist
-                        best_idx = idx_t
+
+                # 1. Explicit bracket-code anchor (e.g. [44.1], [44.2], [18], [20], [34]):
+                # Prefer the unclaimed checkbox sitting on the exact same line as the code
+                # so vertical reflow never causes [44.1] to accidentally grab [44.2] 20pt away.
+                if m_code and len(zones) == 1:
+                    code_token = m_code.group(1)
+                    for cand_p in [p_idx, p_idx + 1, p_idx - 1]:
+                        if cand_p < 0 or cand_p >= len(pdf):
+                            continue
+                        code_rects = pdf[cand_p].search_for(code_token)
+                        if not code_rects:
+                            continue
+                        lrect = code_rects[0]
+                        lcy = (lrect.y0 + lrect.y1) / 2.0
+                        best_code_score = 1e9
+                        for idx_t, (tp, _, tbox, _) in enumerate(deduplicated_targets):
+                            if tp != cand_p or idx_t in claimed_cb_indices:
+                                continue
+                            tcy = (tbox.y0 + tbox.y1) / 2.0
+                            dy = abs(tcy - lcy)
+                            if dy < 12.0 and tbox.x0 >= lrect.x0 - 20.0:
+                                tcx = (tbox.x0 + tbox.x1) / 2.0
+                                score = dy * 4.0 + abs(tcx - zcx) * 0.2
+                                if score < best_code_score:
+                                    best_code_score = score
+                                    best_idx = idx_t
+                        if best_idx is not None:
+                            break
+
+                # 2. Snap to nearest detected PDF square/glyph within ±22pt on the same page
+                if best_idx is None:
+                    best_dist = 22.0
+                    for idx_t, (tp, _, tbox, _) in enumerate(deduplicated_targets):
+                        if tp != p_idx or idx_t in claimed_cb_indices:
+                            continue
+                        tcx = (tbox.x0 + tbox.x1) / 2.0
+                        tcy = (tbox.y0 + tbox.y1) / 2.0
+                        dist = ((tcx - zcx) ** 2 + (tcy - zcy) ** 2) ** 0.5
+                        if dist < best_dist:
+                            best_dist = dist
+                            best_idx = idx_t
 
                 if best_idx is None:
-                    # Reflow fallback: when earlier filled lines push a checkbox onto the next
+                    # 3. Reflow fallback: when earlier filled lines push a checkbox onto the next
                     # page (e.g. [18] Thửa duy nhất moving from Page 1 to Page 2), locate the
                     # field's label text across adjacent pages and snap to the unclaimed PDF
                     # checkbox on that same line.
-                    full_label = str(field.get("name") or "").strip()
-                    raw_label = re.sub(r"^\[\d+(?:\.\d+)*\]\s*", "", full_label).strip()
-                    m_code = re.match(r"^(\[\d+(?:\.\d+)*\])", full_label)
                     search_terms = []
                     if m_code:
                         search_terms.append(m_code.group(1))
@@ -1251,8 +1299,26 @@ def _overlay_form_controls(
     os.replace(pdf_path + ".overlay", pdf_path)
 
 
-def _populate_table_data(doc: Any, payload: dict, form: FormSchema) -> None:
-    """Điền dữ liệu danh sách (đồng sở hữu, ...) vào bảng Word."""
+def _find_jinja_table_indices(doc: Any) -> set[int]:
+    """Identify tables already natively bound with Jinja {{ ... }} placeholders."""
+    indices: set[int] = set()
+    try:
+        docx_obj = doc.get_docx() if hasattr(doc, "get_docx") else doc
+        for ti, table in enumerate(getattr(docx_obj, "tables", [])):
+            if any("{{" in cell.text for row in table.rows for cell in row.cells):
+                indices.add(ti)
+    except Exception:
+        pass
+    return indices
+
+
+def _populate_table_data(
+    doc: Any,
+    payload: dict,
+    form: FormSchema,
+    skip_table_indices: Optional[set[int]] = None,
+) -> None:
+    """Điền dữ liệu danh sách (đồng sở hữu, ...) vào bảng Word (chỉ cho bảng chưa bind Jinja)."""
     import re
     key_to_meta: dict[str, dict] = {}
     if form and isinstance(form.fields, list):
@@ -1314,7 +1380,12 @@ def _populate_table_data(doc: Any, payload: dict, form: FormSchema) -> None:
                 "ty_le": p_ty_le
             })
 
-    for table in doc.tables:
+    skip_set = skip_table_indices or set()
+    for ti, table in enumerate(doc.tables):
+        if ti in skip_set:
+            continue
+        if len(table.rows) >= 2 and any(re.search(r"\[\d+\.\d+\]", c.text) for c in table.rows[1].cells):
+            continue
         header_text = " ".join(c.text.lower() for c in table.rows[0].cells) if table.rows else ""
         if "đồng sở hữu" in header_text or ("sở hữu" in header_text and "tỷ lệ" in header_text):
             for idx, entry in enumerate(entries):
@@ -1498,8 +1569,9 @@ async def generate_form(
             mode="user",
             is_docx_export=True,
         )
+        jinja_tables = _find_jinja_table_indices(doc)
         doc.render(render_context)
-        _populate_table_data(doc, payload.data, form)
+        _populate_table_data(doc, payload.data, form, skip_table_indices=jinja_tables)
         
         file_stream = io.BytesIO()
         doc.save(file_stream)
@@ -1644,8 +1716,9 @@ async def export_form(
             is_docx_export=(format.lower() == "docx"),
         )
             
+        jinja_tables = _find_jinja_table_indices(doc)
         doc.render(render_dict)
-        _populate_table_data(doc, payload_dict, form)
+        _populate_table_data(doc, payload_dict, form, skip_table_indices=jinja_tables)
         
         temp_id = f"export_{uuid.uuid4().hex}"
         temp_dir = os.path.join("data", "exports")
@@ -1775,8 +1848,9 @@ async def preview_pdf_form(
             bound_keys = _extract_docx_bound_keys(tpl_stream)
             doc = DocxTemplate(tpl_stream)
             print("DEBUG PREVIEW DATA:", preview_data)
+            jinja_tables = _find_jinja_table_indices(doc)
             doc.render(preview_data)
-            _populate_table_data(doc, payload, form)
+            _populate_table_data(doc, payload, form, skip_table_indices=jinja_tables)
             doc.save(output_docx)
             _deduplicate_docx_zip(output_docx)
         # Convert sang PDF bằng LibreOffice
