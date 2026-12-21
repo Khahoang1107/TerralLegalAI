@@ -641,7 +641,10 @@ def _build_render_context(
                 fkey = _f.get("key", "")
                 fname = (_f.get("name", "") or "").lower()
                 ftype = _f.get("type", "")
-                if (_tvar == fkey or _label == _f.get("name")) and (ftype == "digit_group" or "mã số thuế" in fname):
+                is_cccd_note = any(ex in fname for ex in ("cmnd", "cccd", "hộ chiếu", "chưa có mã số thuế", "chưa có mst"))
+                if (_tvar == fkey or _label == _f.get("name")) and (
+                    ftype == "digit_group" or ("mã số thuế" in fname and not is_cccd_note)
+                ):
                     is_digit_box = True
                     break
 
@@ -1042,6 +1045,39 @@ def _overlay_form_controls(
                     if dist < best_dist:
                         best_dist = dist
                         best_idx = idx_t
+
+                if best_idx is None:
+                    # Reflow fallback: when earlier filled lines push a checkbox onto the next
+                    # page (e.g. [18] Thửa duy nhất moving from Page 1 to Page 2), locate the
+                    # field's label text across adjacent pages and snap to the unclaimed PDF
+                    # checkbox on that same line.
+                    raw_label = re.sub(r"^\[\d+(?:\.\d+)*\]\s*", "", str(field.get("name") or "")).strip()
+                    search_terms = [t for t in [raw_label] if len(t) >= 5]
+                    if "thửa duy nhất" in raw_label.lower():
+                        search_terms.append("thửa đất duy nhất")
+                    for cand_p in [p_idx, p_idx + 1, p_idx - 1]:
+                        if cand_p < 0 or cand_p >= len(pdf):
+                            continue
+                        label_rects = []
+                        for term in search_terms:
+                            label_rects = pdf[cand_p].search_for(term)
+                            if label_rects:
+                                break
+                        if not label_rects:
+                            continue
+                        lrect = label_rects[0]
+                        lcy = (lrect.y0 + lrect.y1) / 2.0
+                        best_reflow_dist = 18.0
+                        for idx_t, (tp, _, tbox, _) in enumerate(deduplicated_targets):
+                            if tp != cand_p or idx_t in claimed_cb_indices:
+                                continue
+                            tcy = (tbox.y0 + tbox.y1) / 2.0
+                            dy = abs(tcy - lcy)
+                            if dy < best_reflow_dist and tbox.x0 >= lrect.x0 - 20.0:
+                                best_reflow_dist = dy
+                                best_idx = idx_t
+                        if best_idx is not None:
+                            break
 
                 if best_idx is not None:
                     claimed_cb_indices.add(best_idx)

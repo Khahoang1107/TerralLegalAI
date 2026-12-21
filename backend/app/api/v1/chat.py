@@ -733,6 +733,7 @@ Yêu cầu:
                         if (is_optional or is_address_subfield or is_skippable_name) and is_explicit_skip_reply(request.question):
                             logger.info(f"Deterministic skip triggered for field {l_key} ({l_field.get('name')}): user said '{request.question}'")
                             collected_data[l_key] = "__SKIPPED__"
+                            det_fields[l_key] = "__SKIPPED__"
 
             asked_composite_groups = list(flow_state.get("asked_composite_groups", []))
             result = await agent.run_extraction(
@@ -762,6 +763,16 @@ Yêu cầu:
                     continue
 
                 field_def = field_map.get(extracted.key, {})
+                # Không để LLM ghi chữ nguyên văn "không có" / "ko có" vào trường chuỗi tùy chọn
+                if (
+                    not field_def.get("required")
+                    and not is_boolean_like_field(field_def)
+                    and field_def.get("type") != "choice"
+                    and not field_def.get("is_virtual")
+                    and is_explicit_skip_reply(str(extracted.value))
+                ):
+                    collected_data[extracted.key] = "__SKIPPED__"
+                    continue
                 # Chuẩn hóa giá trị trước khi validate (boolean → có/không, digit → chỉ số)
                 normalized_value = normalize_field_value(field_def, extracted.value)
                 # Chỉ validate trường cá nhân (không validate trường tự điền)
