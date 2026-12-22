@@ -597,6 +597,12 @@ def prepare_render_payload(form: FormSchema, payload_dict: dict) -> dict:
             for f in form.fields
             if isinstance(f, dict) and f.get("key")
         }
+        label_counts: dict[str, int] = {}
+        for field in form.fields:
+            if isinstance(field, dict) and not field.get("is_virtual") and field.get("name"):
+                lbl = str(field["name"])
+                label_counts[lbl] = label_counts.get(lbl, 0) + 1
+        duplicate_labels = {lbl for lbl, cnt in label_counts.items() if cnt > 1}
         mapping_dict = form.mapping or {}
         for field in form.fields:
             if not isinstance(field, dict):
@@ -605,8 +611,9 @@ def prepare_render_payload(form: FormSchema, payload_dict: dict) -> dict:
             if not fkey:
                 continue
             val = normalized.get(fkey)
-            if val in (None, ""):
-                val = normalized.get(field.get("name"))
+            fname = field.get("name")
+            if val in (None, "") and fname and fname not in duplicate_labels:
+                val = normalized.get(fname)
             if val in (None, ""):
                 continue
             for z in (field.get("visual_zones") or []):
@@ -664,22 +671,32 @@ def _build_render_context(
     _tvar_to_label: dict = {}
     _tvar_to_field: dict = {}
     _friendly_to_tvar: dict = {}
+    _label_counts: dict[str, int] = {}
     for _f in fields_list:
         _fkey = _f.get('key', '') if isinstance(_f, dict) else getattr(_f, 'key', '')
         _fname = _f.get('name', '') if isinstance(_f, dict) else getattr(_f, 'name', '')
+        _is_virt = _f.get('is_virtual', False) if isinstance(_f, dict) else getattr(_f, 'is_virtual', False)
+        if _fname and not _is_virt:
+            _label_counts[_fname] = _label_counts.get(_fname, 0) + 1
         if _fkey:
             _tvar_to_label[_fkey] = _fname or _fkey
             if isinstance(_f, dict):
                 _tvar_to_field[_fkey] = _f
         if _fname and _fkey and _fkey != _fname:
             _friendly_to_tvar[_fname] = _fkey
+    _duplicate_labels = {lbl for lbl, cnt in _label_counts.items() if cnt > 1}
 
     context_data: dict = {}
 
     for _tvar in template_vars:
         _label = _tvar_to_label.get(_tvar, _tvar)
         _fmeta = _tvar_to_field.get(_tvar)
-        _val = normalized.get(_tvar) or normalized.get(_label) or ''
+        if _tvar in normalized:
+            _val = normalized.get(_tvar) or ''
+        elif _label not in _duplicate_labels:
+            _val = normalized.get(_label) or ''
+        else:
+            _val = ''
 
         has_explicit_digit_groups = any(
             isinstance(_f, dict) and _f.get("type") == "digit_group"

@@ -66,7 +66,8 @@ function applyModalTaxFormulas(fields: any[], data: Record<string, string>): Rec
   const next = { ...data };
   const setAll = (f: any, value: string) => {
     if (!f) return;
-    for (const k of [f.group_key, f.key, f.name].filter(Boolean)) {
+    const keys = f.type === "digit_group" ? [f.group_key, f.key] : [f.key || f.name];
+    for (const k of keys.filter(Boolean)) {
       next[k] = value;
     }
   };
@@ -203,9 +204,28 @@ export default function FormReviewModal({ formId, initialData, onClose }: FormRe
     }
   };
 
-  // Lấy giá trị hiện tại của field theo nhiều key
+  // Phát hiện các nhãn trùng nhau trong cùng biểu mẫu (VD: "Ngày cấp", "Nơi cấp", "Quận/huyện", "Tỉnh/Thành phố")
+  // để tránh việc sửa 1 ô ghi đè sang tất cả các mục khác cùng tên nhãn.
+  const duplicateLabelNames = (() => {
+    const counts = new Map<string, number>();
+    for (const f of (formSchema?.fields || [])) {
+      if (!f || f.is_virtual || !f.name) continue;
+      counts.set(f.name, (counts.get(f.name) || 0) + 1);
+    }
+    const dups = new Set<string>();
+    counts.forEach((count, name) => {
+      if (count > 1) dups.add(name);
+    });
+    return dups;
+  })();
+
+  // Lấy giá trị hiện tại của field (chỉ fallback theo name khi name là duy nhất)
   const getFieldValue = (field: any): string => {
-    const keys = [field.group_key, field.key, field.name].filter(Boolean);
+    const keys = [
+      field.type === 'digit_group' ? field.group_key : undefined,
+      field.key,
+      !duplicateLabelNames.has(field.name) ? field.name : undefined,
+    ].filter(Boolean);
     for (const key of keys) {
       const v = formData[key];
       if (v !== undefined && v !== null) return String(v);
@@ -213,9 +233,12 @@ export default function FormReviewModal({ formId, initialData, onClose }: FormRe
     return '';
   };
 
-  // Set giá trị theo TẤT CẢ keys của field (key + name + group_key) và tự tính lại trường công thức
+  // Set giá trị chính xác theo key của field (không ghi vào field.name nếu bị trùng nhãn)
   const setFieldValue = (field: any, value: string) => {
-    const keys = [field.group_key, field.key, field.name].filter(Boolean);
+    const keys = [
+      field.type === 'digit_group' ? field.group_key : undefined,
+      field.key || field.name,
+    ].filter(Boolean);
     const fname = String(field.name || "").toLowerCase();
     const isFormulaTarget =
       /\[(46|48|49|50)\]/.test(fname) ||
@@ -223,6 +246,10 @@ export default function FormReviewModal({ formId, initialData, onClose }: FormRe
     setFormData(prev => {
       const next = { ...prev };
       keys.forEach(k => { next[k] = value; });
+      // Nếu nhãn trùng từng bị lưu ở khóa theo tên, xóa khóa tên để không bị nhân bản sang ô khác
+      if (field.name && duplicateLabelNames.has(field.name) && field.key && field.key !== field.name) {
+        delete next[field.name];
+      }
       if (!isFormulaTarget && formSchema?.fields) {
         return applyModalTaxFormulas(formSchema.fields, next);
       }
