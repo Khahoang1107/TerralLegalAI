@@ -41,7 +41,7 @@ function applyModalTaxFormulas(fields: any[], data: Record<string, string>): Rec
     if (!byCode["45"] && low.includes("giá trị chuyển nhượng") && low.includes("bất động sản")) byCode["45"] = f;
     if (!byCode["46"] && low.includes("thuế") && low.includes("phát sinh") && low.includes("chuyển nhượng")) byCode["46"] = f;
     if (!byCode["47"] && low.includes("thu nhập miễn thuế")) byCode["47"] = f;
-    if (!byCode["48"] && low.includes("thuế") && low.includes("được miễn") && !m?.[1]?.startsWith("51")) byCode["48"] = f;
+    if (!byCode["48"] && low.includes("thuế") && low.includes("được miễn") && !m?.[1]?.startsWith("51") && !low.includes("đồng sở hữu") && !low.includes("chủ sở hữu") && !low.includes("số thuế được miễn")) byCode["48"] = f;
     if (!byCode["49"] && low.includes("thuế") && low.includes("phải nộp") && low.includes("chuyển nhượng")) byCode["49"] = f;
     if (!byCode["50"] && low.includes("thuế") && low.includes("phải nộp") && (low.includes("thừa kế") || low.includes("quà tặng"))) byCode["50"] = f;
   }

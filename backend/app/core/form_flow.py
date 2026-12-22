@@ -149,7 +149,12 @@ def _infer_builtin_tax_formula(
         if "45" in references:
             return "[45] * 2%", True
 
-    if label_str == "48" or ("thuế" in name_low and "được miễn" in name_low and "51" not in label_str):
+    if label_str == "48" or (
+        "thuế" in name_low
+        and "được miễn" in name_low
+        and "51" not in label_str
+        and not any(ex in name_low for ex in ("đồng sở hữu", "chủ sở hữu", "số thuế được miễn"))
+    ):
         if "47" in references:
             return "[47] * 2%", True
 
