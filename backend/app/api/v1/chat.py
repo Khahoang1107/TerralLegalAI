@@ -1070,15 +1070,29 @@ Quy tắc phân biệt chặt chẽ:
                     continue
 
                 field_def = field_map.get(extracted.key, {})
-                # Không để LLM ghi chữ nguyên văn "không có" / "ko có" vào trường chuỗi tùy chọn
+                # Không bao giờ để LLM ghi nguyên văn "bỏ qua" / "không có" / "ko có" vào trường chữ trên biểu mẫu
                 if (
-                    not field_def.get("required")
-                    and not is_boolean_like_field(field_def)
+                    not is_boolean_like_field(field_def)
                     and field_def.get("type") != "choice"
                     and not field_def.get("is_virtual")
                     and is_explicit_skip_reply(str(extracted.value))
                 ):
-                    collected_data[extracted.key] = "__SKIPPED__"
+                    f_name_low = str(field_def.get("name") or "").lower()
+                    is_soft_skippable = (
+                        not field_def.get("required")
+                        or any(
+                            sub in f_name_low
+                            for sub in (
+                                "số nhà", "đường", "tổ", "thôn", "ngõ", "hẻm", "tòa nhà",
+                                "tỷ lệ", "hệ số", "phân bổ", "email", "đại lý", "hạn mức",
+                                "ghi chú", "miễn", "loại 2", "cấp nhà ở", "diện tích sàn",
+                            )
+                        )
+                    )
+                    if is_soft_skippable:
+                        collected_data[extracted.key] = "__SKIPPED__"
+                    else:
+                        new_invalid_fields.append(extracted.key)
                     continue
                 # Chuẩn hóa giá trị trước khi validate (boolean → có/không, digit → chỉ số)
                 normalized_value = normalize_field_value(field_def, extracted.value)

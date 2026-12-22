@@ -7,7 +7,7 @@ import docx
 
 
 BLANK_PATTERN = re.compile(
-    r'(?:[\._](?:&nbsp;|\s)*){3,}|\t+|[\u2610\u25a1]'
+    r'(?:[\._\u2026\u2025](?:&nbsp;|\s)*){3,}|\t+|[\u2610\u25a1]'
     r'|\u2026+|\u2025+|[\u2013\u2014]{2,}'
 )
 W_NAMESPACE = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -159,6 +159,70 @@ def _restore_signing_date(document, fields):
         _replace_spans(paragraph, changes)
 
 
+def _cleanup_template_tag_surroundings(document) -> None:
+    """Clean leftover trailing dots and missing spaces around {{ tag }} bindings.
+
+    Templates often mix Unicode ellipses ('…') and ASCII dots ('.') across XML runs,
+    so a bound {{ field_xxx }} tag can still be followed by leftover '................'
+    or glued directly to a colon/label ('thuế:{{ field_9004 }}').
+    Uses non-zero spans so _replace_spans always hits the exact run even across boundaries.
+    """
+    tag_re = re.compile(r'\{\{\s*\w+\s*\}\}')
+    for paragraph in _paragraphs(document, include_empty=False):
+        text = paragraph.text
+        if '{{' not in text:
+            continue
+        changes = []
+        for match in tag_re.finditer(text):
+            start, end = match.span()
+            # 1. Strip leftover dot/ellipsis sequences immediately after {{ tag }}
+            #    and optionally ensure a single space before units like 'đồng' or 'm2'.
+            m_dots = re.match(r'[.\u2026\u2025_]+', text[end:])
+            after_dots_end = end + m_dots.end() if m_dots else end
+            rest_after = text[after_dots_end:]
+            needs_space_after = bool(re.match(r'^(?:đồng|m2|m²|\[|[A-Za-zÀ-ỹ])', rest_after, flags=re.IGNORECASE))
+            if m_dots or needs_space_after:
+                changes.append((end - 1, after_dots_end, '} ' if needs_space_after else '}'))
+            # 2. Ensure a clean space before {{ tag }} if glued to ':' or a Vietnamese letter/digit
+            if start > 0 and re.match(r'[:A-Za-zÀ-ỹ0-9\)]', text[start - 1]):
+                changes.append((start, start + 1, ' {'))
+        if changes:
+            _replace_spans(paragraph, changes)
+
+
+def _strip_contaminated_trailing_tthc(document) -> None:
+    """Remove unrelated LPTB procedure instructions appended after 03/BĐS-TNCN notes."""
+    head_text = " ".join(p.text for p in document.paragraphs[:15]).lower()
+    if "thuế thu nhập cá nhân" not in head_text and "thua nhập cá nhân" not in head_text:
+        return
+    cut_index = None
+    seen_notes = False
+    for idx, p in enumerate(document.paragraphs):
+        t = p.text.strip().lower()
+        if t.startswith("ghi chú"):
+            seen_notes = True
+        elif seen_notes and (
+            "5. khai lệ phí trước bạ" in t
+            or "miễn lệ phí trước bạ đối với tài sản khác" in t
+        ):
+            cut_index = idx
+            break
+    if cut_index is None:
+        return
+    # Remove every body element from cut_index paragraph onward (including trailing blank page)
+    cut_elem = document.paragraphs[cut_index]._element
+    body = document.element.body
+    removing = False
+    to_remove = []
+    for child in list(body):
+        if child is cut_elem:
+            removing = True
+        if removing and not child.tag.endswith("}sectPr"):
+            to_remove.append(child)
+    for elem in to_remove:
+        body.remove(elem)
+
+
 def bound_template_stream(template_path, mapping, fields=None):
     """Render on a copy, preserving the uploaded template and its existing tags."""
     document = docx.Document(template_path)
@@ -227,6 +291,9 @@ def bound_template_stream(template_path, mapping, fields=None):
                     for r in p.runs:
                         if kinh_gui_tag in r.text:
                             r.text = re.sub(r'\{\{\s*' + kinh_gui_tag + r'\s*\}\}', '', r.text)
+
+    _cleanup_template_tag_surroundings(document)
+    _strip_contaminated_trailing_tthc(document)
 
     stream = io.BytesIO()
     document.save(stream)

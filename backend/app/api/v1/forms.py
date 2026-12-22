@@ -412,12 +412,42 @@ def _find_vietnamese_font_path() -> Optional[str]:
     return None
 
 
+def _format_vietnamese_currency_if_applicable(field: dict | None, value: Any) -> Any:
+    """Format pure numeric currency fields with Vietnamese thousand dots (e.g. 1.500.000.000)."""
+    if not field or not isinstance(value, str):
+        return value
+    if field.get("type") in ("digit_group", "boolean", "checkbox", "choice"):
+        return value
+    name_low = str(field.get("name") or "").lower()
+    is_money = any(
+        kw in name_low
+        for kw in ("giá trị", "thu nhập", "thuế tncn", "thuế thu nhập", "số thuế", "số tiền", "đơn giá", "đồng")
+    ) and not any(ex in name_low for ex in ("tỷ lệ", "mã số thuế", "mst", "cccd", "cmnd", "điện thoại", "ngày", "tháng", "năm"))
+    if not is_money:
+        return value
+    raw = value.strip().replace(" ", "")
+    if re.fullmatch(r"-?\d{4,}", raw):
+        sign = "-" if raw.startswith("-") else ""
+        digits = raw[1:] if sign else raw
+        grouped = f"{int(digits):,}".replace(",", ".")
+        return f"{sign}{grouped}"
+    return value
+
+
 def prepare_render_payload(form: FormSchema, payload_dict: dict) -> dict:
-    """Chuẩn hóa giá trị boolean và tách chuỗi cho digit_group."""
+    """Chuẩn hóa giá trị boolean, tự tính trường công thức và tách chuỗi cho digit_group."""
+    from backend.app.core.form_flow import apply_calculated_fields
+
     print("DEBUG PAYLOAD_DICT:", payload_dict)
     TRUE_VALUES = {"có", "co", "yes", "true", "1", "x", "☑", "rồi", "đúng"}
-    
+    SKIP_LITERALS = {"__skipped__", "bỏ qua", "bo qua", "skip"}
+
+    working_payload = dict(payload_dict or {})
+    if form and isinstance(form.fields, list):
+        apply_calculated_fields(form.fields, working_payload)
+
     field_types = {}
+    field_meta_by_key: dict[str, dict] = {}
     checkbox_keys: set[str] = set()
     if form and isinstance(form.fields, list):
         for f in form.fields:
@@ -425,6 +455,9 @@ def prepare_render_payload(form: FormSchema, payload_dict: dict) -> dict:
                 field_types[f.get("name")] = f.get("type")
                 if f.get("key"):
                     field_types[f.get("key")] = f.get("type")
+                    field_meta_by_key[f["key"]] = f
+                if f.get("name"):
+                    field_meta_by_key.setdefault(f["name"], f)
                 if _is_checkbox_field(f):
                     if f.get("key"):
                         checkbox_keys.add(f["key"])
@@ -432,10 +465,10 @@ def prepare_render_payload(form: FormSchema, payload_dict: dict) -> dict:
                         checkbox_keys.add(f["name"])
                     
     normalized = {}
-    for k, v in payload_dict.items():
+    for k, v in working_payload.items():
         is_boolean = field_types.get(k) in ("boolean", "checkbox") or k in checkbox_keys
         
-        if isinstance(v, str) and v == "__SKIPPED__":
+        if isinstance(v, str) and v.strip().lower() in SKIP_LITERALS:
             normalized[k] = ""
         elif is_boolean and isinstance(v, str) and v.strip().lower() in TRUE_VALUES:
             # Times New Roman trên LibreOffice không luôn có glyph ✓; dùng X để
@@ -446,7 +479,7 @@ def prepare_render_payload(form: FormSchema, payload_dict: dict) -> dict:
         elif isinstance(v, bool):
             normalized[k] = "X" if v else ""
         else:
-            normalized[k] = v
+            normalized[k] = _format_vietnamese_currency_if_applicable(field_meta_by_key.get(k), v)
 
     # Các ô ngày lập đơn không lấy từ AI hoặc người dùng; luôn dùng ngày xuất
     # biểu mẫu để bảo đảm ngày/tháng/năm đồng nhất.

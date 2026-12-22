@@ -8,14 +8,97 @@ interface FormReviewModalProps {
   onClose: () => void;
 }
 
+const SKIP_LITERALS = new Set(["__skipped__", "bỏ qua", "bo qua", "skip"]);
+
+function parseViNumber(raw: string | undefined): number | null {
+  if (!raw) return null;
+  let cleaned = String(raw).trim();
+  if (!cleaned || SKIP_LITERALS.has(cleaned.toLowerCase())) return null;
+  cleaned = cleaned.replace(/(?:đồng|dong|vnđ|vnd|m2|m²|%)\s*$/i, "").replace(/\s+/g, "");
+  if (!/^[-+]?\d[\d.,]*$/.test(cleaned)) return null;
+  if (cleaned.includes(".") && cleaned.includes(",")) {
+    cleaned = cleaned.replace(/\./g, "").replace(",", ".");
+  } else if ((cleaned.match(/\./g) || []).length > 1 || (cleaned.includes(".") && cleaned.split(".").pop()?.length === 3)) {
+    cleaned = cleaned.replace(/\./g, "");
+  } else if ((cleaned.match(/,/g) || []).length > 1 || (cleaned.includes(",") && cleaned.split(",").pop()?.length === 3)) {
+    cleaned = cleaned.replace(/,/g, "");
+  } else {
+    cleaned = cleaned.replace(",", ".");
+  }
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num : null;
+}
+
+function applyModalTaxFormulas(fields: any[], data: Record<string, string>): Record<string, string> {
+  if (!Array.isArray(fields) || fields.length === 0) return data;
+  const byCode: Record<string, any> = {};
+  for (const f of fields) {
+    if (!f || f.is_virtual) continue;
+    const name = String(f.name || "");
+    const m = name.match(/\[(\d+(?:\.\d+)*)\]/);
+    if (m) byCode[m[1]] = f;
+    const low = name.toLowerCase();
+    if (!byCode["45"] && low.includes("giá trị chuyển nhượng") && low.includes("bất động sản")) byCode["45"] = f;
+    if (!byCode["46"] && low.includes("thuế") && low.includes("phát sinh") && low.includes("chuyển nhượng")) byCode["46"] = f;
+    if (!byCode["47"] && low.includes("thu nhập miễn thuế")) byCode["47"] = f;
+    if (!byCode["48"] && low.includes("thuế") && low.includes("được miễn") && !m?.[1]?.startsWith("51")) byCode["48"] = f;
+    if (!byCode["49"] && low.includes("thuế") && low.includes("phải nộp") && low.includes("chuyển nhượng")) byCode["49"] = f;
+    if (!byCode["50"] && low.includes("thuế") && low.includes("phải nộp") && (low.includes("thừa kế") || low.includes("quà tặng"))) byCode["50"] = f;
+  }
+  if (!byCode["45"]) return data;
+
+  const getVal = (f: any) => {
+    if (!f) return "";
+    for (const k of [f.group_key, f.key, f.name].filter(Boolean)) {
+      if (data[k] !== undefined && data[k] !== null && data[k] !== "") return String(data[k]);
+    }
+    return "";
+  };
+  const isTrue = (v: string) => ["true", "có", "co", "yes", "1", "x", "☑"].includes(v.trim().toLowerCase());
+  const v45 = parseViNumber(getVal(byCode["45"]));
+  if (v45 === null) return data;
+  const v47 = parseViNumber(getVal(byCode["47"])) ?? 0;
+  const has44_1 = Boolean(byCode["44.1"]);
+  const has44_2 = Boolean(byCode["44.2"]);
+  const isTransfer = has44_1 ? (getVal(byCode["44.1"]) ? isTrue(getVal(byCode["44.1"])) : true) : true;
+  const isInheritance = has44_2 ? isTrue(getVal(byCode["44.2"])) : false;
+
+  const next = { ...data };
+  const setAll = (f: any, value: string) => {
+    if (!f) return;
+    for (const k of [f.group_key, f.key, f.name].filter(Boolean)) {
+      next[k] = value;
+    }
+  };
+
+  if (isTransfer || !isInheritance) {
+    const v46 = Math.max(0, Math.round(v45 * 0.02));
+    const v48 = Math.max(0, Math.round(v47 * 0.02));
+    const v49 = Math.max(0, v46 - v48);
+    if (byCode["46"]) setAll(byCode["46"], String(v46));
+    if (byCode["48"]) setAll(byCode["48"], String(v48));
+    if (byCode["49"]) setAll(byCode["49"], String(v49));
+    if (byCode["50"] && !isInheritance) setAll(byCode["50"], "");
+  } else if (isInheritance) {
+    const v50 = Math.max(0, Math.round((v45 - v47 - 10_000_000) * 0.1));
+    if (byCode["50"]) setAll(byCode["50"], String(v50));
+    if (byCode["46"]) setAll(byCode["46"], "");
+    if (byCode["49"]) setAll(byCode["49"], "");
+  }
+  return next;
+}
+
 export default function FormReviewModal({ formId, initialData, onClose }: FormReviewModalProps) {
-  // Normalize initialData: convert boolean/number values to strings
+  // Normalize initialData: convert boolean/number values to strings and strip literal skip tokens
   const normalizeData = (data: Record<string, any>): Record<string, string> => {
     const result: Record<string, string> = {};
     for (const [k, v] of Object.entries(data || {})) {
       if (v === null || v === undefined) result[k] = '';
       else if (typeof v === 'boolean') result[k] = v ? 'true' : 'false';
-      else result[k] = String(v);
+      else {
+        const s = String(v);
+        result[k] = SKIP_LITERALS.has(s.trim().toLowerCase()) ? '' : s;
+      }
     }
     return result;
   };
@@ -30,7 +113,10 @@ export default function FormReviewModal({ formId, initialData, onClose }: FormRe
 
   useEffect(() => {
     formsApi.getForm(formId).then(form => {
-      if (form) setFormSchema(form);
+      if (form) {
+        setFormSchema(form);
+        setFormData(prev => applyModalTaxFormulas(form.fields || [], prev));
+      }
     }).catch(console.error);
   }, [formId]);
 
@@ -127,12 +213,19 @@ export default function FormReviewModal({ formId, initialData, onClose }: FormRe
     return '';
   };
 
-  // Set giá trị theo TẤT CẢ keys của field (key + name + group_key)
+  // Set giá trị theo TẤT CẢ keys của field (key + name + group_key) và tự tính lại trường công thức
   const setFieldValue = (field: any, value: string) => {
     const keys = [field.group_key, field.key, field.name].filter(Boolean);
+    const fname = String(field.name || "").toLowerCase();
+    const isFormulaTarget =
+      /\[(46|48|49|50)\]/.test(fname) ||
+      (fname.includes("thuế") && (fname.includes("phát sinh") || fname.includes("được miễn") || fname.includes("phải nộp")));
     setFormData(prev => {
       const next = { ...prev };
       keys.forEach(k => { next[k] = value; });
+      if (!isFormulaTarget && formSchema?.fields) {
+        return applyModalTaxFormulas(formSchema.fields, next);
+      }
       return next;
     });
   };

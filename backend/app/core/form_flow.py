@@ -37,7 +37,10 @@ def _decimal_value(value: Any) -> Decimal:
         raise InvalidOperation
     if isinstance(value, (int, float, Decimal)):
         return Decimal(str(value))
-    raw = str(value).strip().replace(" ", "")
+    raw = str(value).strip()
+    # Strip trailing Vietnamese units such as "đồng", "VNĐ", "VND", "m2", "m²", "%"
+    raw = re.sub(r"(?:đồng|dong|vnđ|vnd|m2|m²|mét\s*vuông|%)\s*$", "", raw, flags=re.IGNORECASE).strip()
+    raw = raw.replace(" ", "")
     if not re.fullmatch(r"[-+]?\d[\d.,]*", raw):
         raise InvalidOperation
     if "." in raw and "," in raw:
@@ -49,6 +52,26 @@ def _decimal_value(value: Any) -> Decimal:
     else:
         raw = raw.replace(",", ".")
     return Decimal(raw)
+
+
+def _normalize_formula_expression(formula: str) -> str:
+    """Normalize Vietnamese administrative formula syntax into pure arithmetic.
+
+    Supports 'x'/'×' multiplication, percentages ('2%' -> '(2/100)'), and
+    Vietnamese thousand-grouped constants ('10.000.000' -> '10000000').
+    """
+    expr = (formula or "").strip()
+    # Strip leading "[46] =" or "{" / "}" wrappers if copied from form prose
+    expr = expr.strip("{}")
+    expr = re.sub(r"^\s*(?:\[\d+(?:\.\d+)*\]\s*)?=\s*", "", expr)
+    # Replace multiplication symbols x / × between operands
+    expr = expr.replace("×", "*")
+    expr = re.sub(r"(?<=[\]\d\)\s])[xX](?=[\[\d\(\s])", "*", expr)
+    # Convert Vietnamese thousand-grouped literals like 10.000.000 -> 10000000
+    expr = re.sub(r"\b\d{1,3}(?:\.\d{3})+\b", lambda m: m.group(0).replace(".", ""), expr)
+    # Convert percentages like 2% or 10.5% -> (2/100)
+    expr = re.sub(r"(\d+(?:[.,]\d+)?)\s*%", lambda m: f"({m.group(1).replace(',', '.')}/100)", expr)
+    return expr
 
 
 def _eval_decimal_expression(expression: str) -> Decimal:
@@ -75,13 +98,86 @@ def _eval_decimal_expression(expression: str) -> Decimal:
     return visit(ast.parse(expression, mode="eval"))
 
 
+def _format_decimal_result(result: Decimal) -> str:
+    integral = result == result.to_integral_value()
+    return str(result.quantize(Decimal("1"))) if integral else format(result.normalize(), "f")
+
+
+def _infer_builtin_tax_formula(
+    field: Dict[str, Any],
+    references: Dict[str, Dict[str, Any]],
+    data: MutableMapping[str, Any],
+) -> tuple[str | None, bool]:
+    """Infer standard legal formulas for 03/BĐS-TNCN fields ([46], [48], [49], [50]).
+
+    Returns (formula_string_or_None, clamp_non_negative).
+    """
+    name = str(field.get("name") or "")
+    name_low = name.lower()
+    label = _label_order(name)
+    label_str = ".".join(str(p) for p in label) if label else ""
+
+    # Check [44.1] (chuyển nhượng) vs [44.2] (thừa kế, quà tặng) when present
+    f_44_1 = references.get("44.1")
+    f_44_2 = references.get("44.2")
+    is_transfer = (
+        not is_false_value(data.get(str(f_44_1.get("key", ""))))
+        if f_44_1 and data.get(str(f_44_1.get("key", ""))) not in (None, "")
+        else True
+    )
+    is_inheritance = (
+        not is_false_value(data.get(str(f_44_2.get("key", ""))))
+        if f_44_2 and data.get(str(f_44_2.get("key", ""))) not in (None, "")
+        else False
+    )
+
+    # 1. Explicit inline formula in field name: e.g. "(= [45] x 2%)", "(= [47] x 2%)"
+    m_inline = re.search(r"\(\s*(?:=\s*)?([^\(\)]*\[\d+(?:\.\d+)*\][^\(\)]*)\)", name)
+    if m_inline:
+        candidate = m_inline.group(1).strip()
+        if label_str == "46" and not is_transfer and is_inheritance:
+            return None, True
+        if label_str == "50" and not is_inheritance:
+            return None, True
+        if any(op in candidate for op in ("*", "x", "X", "×", "+", "-", "/")):
+            return candidate, True
+
+    # 2. Standard 03/BĐS-TNCN legal formulas by bracket index or semantic label
+    if label_str == "46" or ("thuế" in name_low and "phát sinh" in name_low and "chuyển nhượng" in name_low):
+        if not is_transfer and is_inheritance:
+            return None, True
+        if "45" in references:
+            return "[45] * 2%", True
+
+    if label_str == "48" or ("thuế" in name_low and "được miễn" in name_low and "51" not in label_str):
+        if "47" in references:
+            return "[47] * 2%", True
+
+    if label_str == "49" or ("thuế" in name_low and "phải nộp" in name_low and "chuyển nhượng" in name_low):
+        if not is_transfer and is_inheritance:
+            return None, True
+        if "46" in references and "48" in references:
+            return "[46] - [48]", True
+        if "46" in references:
+            return "[46]", True
+
+    if label_str == "50" or ("thuế" in name_low and "phải nộp" in name_low and ("thừa kế" in name_low or "quà tặng" in name_low)):
+        if not is_inheritance:
+            return None, True
+        if "45" in references:
+            return "([45] - [47] - 10.000.000) * 10%", True
+
+    return None, False
+
+
 def apply_calculated_fields(fields: Iterable[Dict[str, Any]], data: MutableMapping[str, Any]) -> None:
-    """Resolve formula fields in display order when all referenced inputs exist."""
+    """Resolve explicit and standard legal formula fields in display order."""
     ordered = order_fields(fields)
     references: Dict[str, Dict[str, Any]] = {}
     for field in ordered:
         key = str(field.get("key", ""))
         name = str(field.get("name", ""))
+        name_low = name.lower()
         if key:
             references[key] = field
         if name:
@@ -89,42 +185,84 @@ def apply_calculated_fields(fields: Iterable[Dict[str, Any]], data: MutableMappi
         label = _label_order(name)
         if label:
             references[".".join(str(part) for part in label)] = field
+        # Semantic fallback for [45] when Admin omitted the "[45]" prefix on the label
+        if "45" not in references and "giá trị chuyển nhượng" in name_low and "bất động sản" in name_low:
+            references["45"] = field
+        if "47" not in references and "thu nhập miễn thuế" in name_low:
+            references["47"] = field
         raw_order = field.get("display_order")
         if isinstance(raw_order, int) and raw_order > 0 and raw_order % 100 == 0:
-            references[str(raw_order // 100)] = field
+            references.setdefault(str(raw_order // 100), field)
+
+    # Identify optional/zero-defaultable references (e.g. [47] Thu nhập miễn thuế, [48] Thuế được miễn)
+    def _is_zero_default_ref(ref_field: Dict[str, Any] | None) -> bool:
+        if not ref_field:
+            return False
+        lbl = _label_order(str(ref_field.get("name") or ""))
+        if lbl in {(47,), (48,)}:
+            return True
+        nlow = str(ref_field.get("name") or "").lower()
+        return "miễn thuế" in nlow or "được miễn" in nlow
 
     for field in ordered:
-        if field.get("value_source") != "formula":
-            continue
         target = str(field.get("key", ""))
-        formula = str(field.get("calculation_formula") or "").strip()
-        if not target or not formula:
+        if not target or field.get("is_virtual"):
             continue
+
+        is_explicit_formula = field.get("value_source") == "formula"
+        formula = str(field.get("calculation_formula") or "").strip() if is_explicit_formula else ""
+        clamp_non_negative = False
+
+        if not formula:
+            # Do not overwrite an explicit user-entered number on non-formula fields
+            # unless the field is empty or skipped.
+            if not is_explicit_formula and is_real_value(data.get(target)):
+                continue
+            inferred, clamp_non_negative = _infer_builtin_tax_formula(field, references, data)
+            if not inferred:
+                continue
+            formula = inferred
+
+        normalized_formula = _normalize_formula_expression(formula)
         missing = False
+        had_any_real_ref = False
 
         def replace_reference(match: re.Match[str]) -> str:
-            nonlocal missing
+            nonlocal missing, had_any_real_ref
             ref = match.group(1).strip()
             source = references.get(ref)
             value = data.get(source.get("key", "")) if source else None
             try:
-                return str(_decimal_value(value))
+                dec = _decimal_value(value)
+                had_any_real_ref = True
+                return str(dec)
             except (InvalidOperation, ValueError):
+                if _is_zero_default_ref(source):
+                    return "0"
                 missing = True
                 return "0"
 
-        expression = _FORMULA_REF_RE.sub(replace_reference, formula)
+        expression = _FORMULA_REF_RE.sub(replace_reference, normalized_formula)
         if missing or _FORMULA_REF_RE.search(expression):
-            data.pop(target, None)
+            if is_explicit_formula:
+                data.pop(target, None)
             continue
+        # For inferred formulas referencing only [47] (like [48] = [47] * 2%),
+        # compute 0 only when [47] or [45] actually has a real value so blank forms stay blank.
+        if not is_explicit_formula and not had_any_real_ref:
+            f45 = references.get("45")
+            if not (f45 and is_real_value(data.get(str(f45.get("key", ""))))):
+                continue
         try:
             result = _eval_decimal_expression(expression)
             if not result.is_finite():
                 raise ValueError("Kết quả không hữu hạn")
-            integral = result == result.to_integral_value()
-            data[target] = str(result.quantize(Decimal("1"))) if integral else format(result.normalize(), "f")
+            if clamp_non_negative and result < 0:
+                result = Decimal("0")
+            data[target] = _format_decimal_result(result)
         except (ArithmeticError, InvalidOperation, SyntaxError, ValueError):
-            data.pop(target, None)
+            if is_explicit_formula:
+                data.pop(target, None)
 
 
 def is_false_value(value: Any) -> bool:
@@ -763,8 +901,30 @@ def extract_composite_address_deterministic(
             remaining = remaining[:-1]
 
     result: Dict[str, str] = {}
+    # If a 3-field address (e.g. [08] Địa chỉ, [09] Quận/huyện, [10] Tỉnh/TP) has no ward slot,
+    # keep the ward inside the street/full_address slot rather than losing it or pushing it to district.
+    if "ward" in extracted_slots and "ward" not in slot_to_key:
+        if "full_address" in slot_to_key:
+            pass  # full_address already captures the whole address below
+        elif "street" in slot_to_key:
+            extracted_slots["street"] = (
+                f"{extracted_slots['street']}, {extracted_slots['ward']}"
+                if extracted_slots.get("street")
+                else extracted_slots["ward"]
+            )
     if "full_address" in slot_to_key and extracted_slots:
-        result[slot_to_key["full_address"]] = " ".join(text.split()).strip(" .;-")
+        if "ward" not in slot_to_key and ("district" in slot_to_key or "province" in slot_to_key):
+            # Keep only the local prefix (house/street/hamlet/ward) in [08] so district/province aren't duplicated
+            local_parts = [
+                extracted_slots[s]
+                for s in ("house_number", "building", "alley", "street", "hamlet", "ward")
+                if extracted_slots.get(s)
+            ]
+            result[slot_to_key["full_address"]] = (
+                ", ".join(local_parts) if local_parts else " ".join(text.split()).strip(" .;-")
+            )
+        else:
+            result[slot_to_key["full_address"]] = " ".join(text.split()).strip(" .;-")
     for slot, val in extracted_slots.items():
         target_key = slot_to_key.get(slot)
         if not target_key and slot in ("district", "province"):
