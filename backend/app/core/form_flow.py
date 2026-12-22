@@ -840,14 +840,28 @@ def _find_semantic_field_key(
     return None
 
 
+_SECONDARY_ENTITY_MARKERS = (
+    "đại lý", "dai ly", "ủy quyền", "uy quyen", "khai thay",
+    "đồng sở hữu", "dong so huu", "người sử dụng đất 2", "nguoi su dung dat 2",
+    "chủ sở hữu 2", "chu so huu 2", "sử dụng đất thứ 2", "đồng chủ sở hữu",
+    "người chuyển giao", "nguoi chuyen giao", "bên chuyển nhượng", "ben chuyen nhuong",
+    "chủ dự án", "chu du an", "vợ", "chồng",
+)
+
+
 def extract_multi_fields_deterministic(text: str, form_fields: List[Dict[str, Any]]) -> Dict[str, str]:
     """Deterministic multi-field extraction when user provides batch declarations.
 
     Matches target fields semantically by name/description so fields from one
     template (e.g. Mẫu 18) can never overwrite unrelated keys on another form.
+    When the text mentions a secondary entity (e.g. Đại lý thuế, Đồng sở hữu 2),
+    primary taxpayer personal keys are skipped so they can never be clobbered.
     """
     if not text or not form_fields:
         return {}
+
+    text_low = text.lower()
+    mentions_secondary_entity = any(marker in text_low for marker in _SECONDARY_ENTITY_MARKERS)
 
     extracted: Dict[str, str] = {}
 
@@ -863,7 +877,7 @@ def extract_multi_fields_deterministic(text: str, form_fields: List[Dict[str, An
             extracted[k_recipient] = m.group(1).strip(" .;,")
 
     # 2. Họ và tên (người nộp thuế / người sử dụng đất chính, tránh đại lý / đồng sở hữu 2)
-    k_name = _find_semantic_field_key(
+    k_name = None if mentions_secondary_entity else _find_semantic_field_key(
         form_fields,
         ("họ và tên", "họ tên", "tên người sử dụng", "tên người nộp thuế"),
         ("đại lý", "người sử dụng đất 2", "đồng sở hữu", "vợ", "chồng"),
@@ -874,7 +888,7 @@ def extract_multi_fields_deterministic(text: str, form_fields: List[Dict[str, An
             extracted[k_name] = m.group(1).strip(" .;,")
 
     # 3. Giấy tờ nhân thân / CCCD — bắt buộc đúng 12 chữ số CCCD
-    k_cccd = _find_semantic_field_key(
+    k_cccd = None if mentions_secondary_entity else _find_semantic_field_key(
         form_fields,
         ("giấy tờ nhân thân", "cccd", "căn cước", "cmnd", "số định danh"),
         ("ngày cấp", "nơi cấp", "cơ quan cấp", "đại lý", "2"),
@@ -905,7 +919,7 @@ def extract_multi_fields_deterministic(text: str, form_fields: List[Dict[str, An
                 extracted[k_cccd] = cleaned_cccd
 
     # 4. Địa chỉ đơn (chỉ match trường địa chỉ tổng, không ghi đè vào ô con hoặc đại lý)
-    k_addr = _find_semantic_field_key(
+    k_addr = None if (mentions_secondary_entity or "thửa đất" in text_low) else _find_semantic_field_key(
         form_fields,
         ("địa chỉ",),
         ("đại lý", "thửa đất", "số nhà", "đường", "tổ", "thôn", "phường", "xã", "quận", "huyện", "tỉnh", "email", "thư điện tử"),
@@ -917,7 +931,7 @@ def extract_multi_fields_deterministic(text: str, form_fields: List[Dict[str, An
             extracted[k_addr] = m.group(1).strip(" .;,")
 
     # 5. Điện thoại
-    k_phone = _find_semantic_field_key(
+    k_phone = None if mentions_secondary_entity else _find_semantic_field_key(
         form_fields,
         ("điện thoại", "sđt", "phone"),
         ("đại lý",),
@@ -932,7 +946,7 @@ def extract_multi_fields_deterministic(text: str, form_fields: List[Dict[str, An
                 extracted[k_phone] = clean_phone
 
     # 6. Email / Hộp thư điện tử
-    k_email = _find_semantic_field_key(
+    k_email = None if mentions_secondary_entity else _find_semantic_field_key(
         form_fields,
         ("email", "hộp thư", "thư điện tử"),
         ("đại lý",),
@@ -974,4 +988,370 @@ def extract_multi_fields_deterministic(text: str, form_fields: List[Dict[str, An
             extracted[k_place] = m.group(1).strip(" .;,")
 
     return extracted
+
+
+# ─── Smart Edit Disambiguation (tránh sửa nhầm khi biểu mẫu có nhiều trường cùng loại) ───
+
+_EDIT_COMMAND_RE = re.compile(
+    r"\b(?:sửa(?:\s*lại)?|sua(?:\s*lai)?|đổi(?:\s*lại)?|doi(?:\s*lai)?|"
+    r"cập\s*nhật(?:\s*lại)?|cap\s*nhat(?:\s*lai)?|thay\s*đổi|thay\s*doi|"
+    r"chỉnh\s*sửa|chinh\s*sua|điền\s*lại|dien\s*lai)\b",
+    re.IGNORECASE | re.UNICODE,
+)
+
+_CANCEL_EDIT_RE = re.compile(
+    r"^\s*(?:hủy|huy|thôi|thoi|không\s*sửa(?:\s*nữa)?|khong\s*sua(?:\s*nua)?|"
+    r"ko\s*sửa(?:\s*nữa)?|bỏ\s*qua|bo\s*qua|hủy\s*sửa|huy\s*sua)\s*$",
+    re.IGNORECASE | re.UNICODE,
+)
+
+# (category_id, display_label, user_cues, field_include_any, field_exclude_any)
+_EDIT_CATEGORY_SPECS: Tuple[Tuple[str, str, Tuple[str, ...], Tuple[str, ...], Tuple[str, ...]], ...] = (
+    (
+        "phone",
+        "Số điện thoại",
+        ("số điện thoại", "so dien thoai", "điện thoại", "dien thoai", "sđt", "sdt", "phone"),
+        ("điện thoại", "sđt", "phone"),
+        ("fax",),
+    ),
+    (
+        "email",
+        "Email",
+        ("email", "hộp thư", "hop thu", "thư điện tử", "thu dien tu"),
+        ("email", "hộp thư", "thư điện tử"),
+        (),
+    ),
+    (
+        "mst",
+        "Mã số thuế",
+        ("mã số thuế", "ma so thue", "mst"),
+        ("mã số thuế", "mst"),
+        ("chưa có mst", "chua co mst"),
+    ),
+    (
+        "issue_date",
+        "Ngày cấp",
+        ("ngày cấp", "ngay cap"),
+        ("ngày cấp",),
+        (),
+    ),
+    (
+        "issue_place",
+        "Nơi cấp",
+        ("nơi cấp", "noi cap", "cơ quan cấp", "co quan cap"),
+        ("nơi cấp", "cơ quan cấp"),
+        (),
+    ),
+    (
+        "dob",
+        "Ngày sinh",
+        ("ngày sinh", "ngay sinh", "ngày tháng năm sinh", "ngày/tháng/năm sinh"),
+        ("ngày sinh", "ngày/tháng/năm sinh"),
+        (),
+    ),
+    (
+        "cccd",
+        "CCCD / CMND",
+        ("cccd", "căn cước", "can cuoc", "cmnd", "giấy tờ nhân thân", "giay to nhan than", "số định danh"),
+        ("cccd", "căn cước", "cmnd", "giấy tờ nhân thân", "số định danh", "hộ chiếu"),
+        ("ngày cấp", "nơi cấp", "cơ quan cấp"),
+    ),
+    (
+        "address",
+        "Địa chỉ",
+        ("địa chỉ", "dia chi"),
+        ("địa chỉ",),
+        ("email", "thư điện tử"),
+    ),
+    (
+        "name",
+        "Họ và tên",
+        ("họ và tên", "ho va ten", "họ tên", "ho ten", "tên người", "tên đại lý", "tên chủ"),
+        ("họ và tên", "họ tên", "tên người", "tên tổ chức", "tên đại lý", "tên chủ", "tên cá nhân"),
+        ("địa chỉ", "mã số thuế", "mst", "điện thoại", "ngày", "hợp đồng"),
+    ),
+    (
+        "area",
+        "Diện tích",
+        ("diện tích", "dien tich"),
+        ("diện tích",),
+        (),
+    ),
+)
+
+_CONTEXT_HINTS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("đại lý thuế", ("đại lý", "dai ly", "khai thay", "ủy quyền", "uy quyen")),
+    ("người nộp thuế", ("người nộp thuế", "nguoi nop thue", "nộp thuế", "của tôi", "cua toi", "bản thân")),
+    ("người sử dụng đất 2", ("người sử dụng đất 2", "nguoi su dung dat 2", "đồng sở hữu", "dong so huu", "đồng chủ sở hữu", "thứ 2", "thứ hai", "số 2")),
+    ("người sử dụng đất 1", ("người sử dụng đất 1", "nguoi su dung dat 1", "người sử dụng đất số 1", "thứ 1", "thứ nhất", "số 1")),
+    ("người chuyển giao", ("chuyển giao", "chuyen giao", "bên chuyển nhượng", "ben chuyen nhuong")),
+    ("thửa đất", ("thửa đất", "thua dat", "đất chịu thuế", "dat chiu thue")),
+    ("cư trú", ("cư trú", "cu tru", "thường trú", "thuong tru", "nhận thông báo", "nhan thong bao")),
+    ("dự án", ("dự án", "du an", "chung cư", "chung cu")),
+    ("giấy chứng nhận", ("giấy chứng nhận", "giay chung nhan", "sổ đỏ", "so do", "gcn")),
+)
+
+
+def is_cancel_edit_reply(text: str) -> bool:
+    return bool(_CANCEL_EDIT_RE.match(text or ""))
+
+
+def format_field_display_name(field: Dict[str, Any]) -> str:
+    """Return a clean human-readable field label with meaningful group context."""
+    raw_name = str(field.get("name") or field.get("key") or "").strip()
+    clean_name = _LABEL_RE.sub("", raw_name, count=1).strip(" .:-")
+    group_name = str(
+        field.get("composite_group_name")
+        or field.get("condition_group_name")
+        or field.get("section_name")
+        or ""
+    ).strip()
+    if group_name and not is_internal_group_label(group_name) and group_name.lower() not in clean_name.lower():
+        return f"{clean_name} *(mục {group_name})*"
+    return clean_name
+
+
+def _field_context_blob(field: Dict[str, Any]) -> str:
+    parts = [
+        str(field.get("name") or ""),
+        str(field.get("description") or ""),
+        str(field.get("section_name") or ""),
+        str(field.get("condition_group_name") or ""),
+        str(field.get("composite_group_name") or ""),
+        str(field.get("alternative_branch_name") or ""),
+    ]
+    return " ".join(parts).lower()
+
+
+def _extract_edit_target_and_value(text: str) -> Tuple[str, str | None]:
+    """Split an edit command into (target_phrase, new_value_or_None)."""
+    cleaned = " ".join((text or "").split()).strip()
+    m_val = re.search(
+        r"\b(?:thành|thanh|sang|đổi\s*thành|doi\s*thanh|là|la)\s*[:=]?\s*(.+)$",
+        cleaned,
+        flags=re.IGNORECASE | re.UNICODE,
+    )
+    if m_val:
+        target = cleaned[: m_val.start()].strip(" ,:;-")
+        value = m_val.group(1).strip(" .;,\"'")
+        return target, (value or None)
+    m_colon = re.search(r"[:=]\s*(.+)$", cleaned)
+    if m_colon:
+        target = cleaned[: m_colon.start()].strip(" ,:;-")
+        value = m_colon.group(1).strip(" .;,\"'")
+        return target, (value or None)
+    return cleaned, None
+
+
+def _collect_edit_candidates(
+    category_id: str,
+    include_any: Tuple[str, ...],
+    exclude_any: Tuple[str, ...],
+    form_fields: List[Dict[str, Any]],
+    collected_data: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Collect active physical fields (or composite address groups) matching an edit category."""
+    ordered = order_fields(form_fields)
+    candidates: List[Dict[str, Any]] = []
+    seen_comp_groups: set[str] = set()
+
+    for f in ordered:
+        if not isinstance(f, dict) or f.get("is_virtual"):
+            continue
+        key = str(f.get("key") or "")
+        if not key or f.get("value_source") in {"formula", "current_date"}:
+            continue
+
+        # Composite address groups appear as ONE logical editable target
+        comp_id = str(f.get("composite_group_id") or "")
+        if category_id == "address" and comp_id:
+            if comp_id in seen_comp_groups:
+                continue
+            members = get_composite_group_members(ordered, f)
+            slot_count = sum(
+                1 for m in members if _classify_address_slot(str(m.get("name") or "")) is not None
+            )
+            if slot_count >= 2:
+                seen_comp_groups.add(comp_id)
+                member_vals = [
+                    str(collected_data.get(str(m.get("key") or ""))).strip()
+                    for m in members
+                    if is_real_value(collected_data.get(str(m.get("key") or "")))
+                ]
+                group_label = str(
+                    f.get("composite_group_name") or f.get("section_name") or "Địa chỉ"
+                ).strip()
+                if is_internal_group_label(group_label):
+                    group_label = "Địa chỉ"
+                candidates.append({
+                    "kind": "composite",
+                    "key": key,
+                    "composite_group_id": comp_id,
+                    "label": group_label,
+                    "display_name": f"**{group_label}**",
+                    "current_value": ", ".join(member_vals),
+                    "has_real_value": bool(member_vals),
+                    "is_skipped": all(collected_data.get(str(m.get("key") or "")) == SKIPPED for m in members),
+                    "context_blob": f"{group_label} " + " ".join(_field_context_blob(m) for m in members),
+                })
+                continue
+
+        name_low = str(f.get("name") or "").lower()
+        if exclude_any and any(ex in name_low for ex in exclude_any):
+            continue
+        if not any(inc in name_low for inc in include_any):
+            continue
+        val = collected_data.get(key)
+        candidates.append({
+            "kind": "field",
+            "key": key,
+            "label": str(f.get("name") or key).strip(),
+            "display_name": f"**{format_field_display_name(f)}**" if "*(mục " not in format_field_display_name(f) else format_field_display_name(f).replace(" *(mục ", "** *(mục ", 1).replace("", "**", 1),
+            "current_value": str(val).strip() if is_real_value(val) else "",
+            "has_real_value": is_real_value(val),
+            "is_skipped": val == SKIPPED,
+            "context_blob": _field_context_blob(f),
+        })
+
+    # Prefer currently filled fields; if none filled yet, include non-skipped fields
+    filled = [c for c in candidates if c["has_real_value"]]
+    if filled:
+        return filled
+    active = [c for c in candidates if not c["is_skipped"]]
+    return active or candidates
+
+
+def parse_edit_request(
+    text: str,
+    form_fields: List[Dict[str, Any]],
+    collected_data: Dict[str, Any],
+) -> Dict[str, Any] | None:
+    """Detect a single-target edit command and check whether it is unique or ambiguous.
+
+    Returns:
+      - {"status": "ambiguous", "category_label": ..., "candidates": [...], "new_value": ...}
+      - {"status": "resolved", "category_label": ..., "candidate": {...}, "new_value": ...}
+      - None (not a recognized edit command or multi-field batch edit -> let LLM handle)
+    """
+    if not text or not form_fields or ";" in text:
+        return None
+    if not _EDIT_COMMAND_RE.search(text):
+        return None
+
+    target_phrase, new_value = _extract_edit_target_and_value(text)
+    target_low = target_phrase.lower()
+
+    matched_spec = None
+    for spec in _EDIT_CATEGORY_SPECS:
+        if any(cue in target_low for cue in spec[2]):
+            matched_spec = spec
+            break
+    if not matched_spec:
+        return None
+
+    cat_id, cat_label, _, include_any, exclude_any = matched_spec
+    candidates = _collect_edit_candidates(cat_id, include_any, exclude_any, form_fields, collected_data)
+    if not candidates:
+        return None
+
+    # Clean display_name formatting cleanly
+    for c in candidates:
+        if c["kind"] == "field":
+            fdef = next((f for f in form_fields if str(f.get("key") or "") == c["key"]), {})
+            raw_fmt = format_field_display_name(fdef)
+            if " *(mục " in raw_fmt:
+                base, rest = raw_fmt.split(" *(mục ", 1)
+                c["display_name"] = f"**{base}** *(mục {rest}"
+            else:
+                c["display_name"] = f"**{raw_fmt}**"
+
+    if len(candidates) == 1:
+        return {
+            "status": "resolved",
+            "category_label": cat_label,
+            "candidate": candidates[0],
+            "new_value": new_value,
+        }
+
+    # Try narrowing down by entity/section context mentioned in target_phrase
+    matched_by_ctx: List[Dict[str, Any]] = []
+    for _, hint_keywords in _CONTEXT_HINTS:
+        if any(hk in target_low for hk in hint_keywords):
+            narrowed = [
+                c for c in candidates
+                if any(hk in c["context_blob"] for hk in hint_keywords)
+            ]
+            if len(narrowed) == 1:
+                return {
+                    "status": "resolved",
+                    "category_label": cat_label,
+                    "candidate": narrowed[0],
+                    "new_value": new_value,
+                }
+            if narrowed:
+                matched_by_ctx = narrowed
+
+    final_candidates = matched_by_ctx if len(matched_by_ctx) >= 2 else candidates
+    return {
+        "status": "ambiguous",
+        "category_label": cat_label,
+        "candidates": final_candidates,
+        "new_value": new_value,
+    }
+
+
+def build_edit_disambiguation_question(
+    category_label: str,
+    candidates: List[Dict[str, Any]],
+    new_value: str | None = None,
+) -> str:
+    """Build a clear numbered clarification question when >= 2 matching fields exist."""
+    val_clause = f" thành **{new_value}**" if new_value else ""
+    lines = [
+        f"Biểu mẫu hiện có **{len(candidates)} mục {category_label}** đang có dữ liệu. Bạn muốn sửa mục nào{val_clause}?"
+    ]
+    for idx, c in enumerate(candidates, start=1):
+        cur = f" — hiện tại: `{c['current_value']}`" if c.get("current_value") else ""
+        lines.append(f"{idx}. {c['display_name']}{cur}")
+    lines.append("*(Bạn chỉ cần gõ số thứ tự hoặc tên mục muốn sửa nhé; gõ **hủy** nếu không muốn sửa nữa)*")
+    return "\n".join(lines)
+
+
+def resolve_pending_edit_choice(
+    text: str,
+    candidates: List[Dict[str, Any]],
+) -> Dict[str, Any] | None:
+    """Resolve user's selection ('1', 'mục 2', 'đại lý thuế', ...) to one pending edit candidate."""
+    if not text or not candidates:
+        return None
+    cleaned = " ".join(text.strip().lower().split())
+
+    m_idx = re.fullmatch(r"(?:số|so|mục|muc|cái|cai|chọn|chon|lựa\s*chọn)?\s*(\d+)", cleaned)
+    if m_idx:
+        idx = int(m_idx.group(1))
+        if 1 <= idx <= len(candidates):
+            return candidates[idx - 1]
+
+    # Context hint match
+    for _, hint_keywords in _CONTEXT_HINTS:
+        if any(hk in cleaned for hk in hint_keywords):
+            hits = [c for c in candidates if any(hk in c.get("context_blob", "") for hk in hint_keywords)]
+            if len(hits) == 1:
+                return hits[0]
+
+    # Token overlap on candidate context_blob
+    tokens = {t for t in re.findall(r"[a-zA-Z0-9À-ỹ]+", cleaned) if len(t) >= 2}
+    if tokens:
+        scored = []
+        for c in candidates:
+            blob_tokens = set(re.findall(r"[a-zA-Z0-9À-ỹ]+", c.get("context_blob", "")))
+            overlap = len(tokens & blob_tokens)
+            if overlap > 0:
+                scored.append((overlap, c))
+        if scored:
+            scored.sort(key=lambda item: item[0], reverse=True)
+            if len(scored) == 1 or scored[0][0] > scored[1][0]:
+                return scored[0][1]
+
+    return None
 

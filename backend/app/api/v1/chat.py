@@ -37,6 +37,11 @@ from backend.app.core.form_flow import (
     extract_composite_address_deterministic,
     finalize_composite_group_turn,
     is_real_value,
+    parse_edit_request,
+    build_edit_disambiguation_question,
+    resolve_pending_edit_choice,
+    is_cancel_edit_reply,
+    format_field_display_name,
 )
 import uuid
 
@@ -179,9 +184,199 @@ _MULTIWORD_SKIP_RE = re.compile(
     re.IGNORECASE | re.UNICODE,
 )
 _POST_COMPLETION_EDIT_RE = re.compile(
-    r"\b(sửa|sua|đổi\s*lại|doi\s*lai|cập\s*nhật|cap\s*nhat|thay\s*đổi|thay\s*doi|chỉnh\s*sửa|chinh\s*sua|điền\s*lại|dien\s*lai)\b",
+    r"\b(sửa|sua|đổi\s*lại|doi\s*lai|cập\s*nhật|cap\s*nhat|thay\s*đổi|thay\s*doi|chỉnh\s*sửa|chinh\s*sua|điền\s*lại|dien\s*lai|xóa\s*(?:bỏ)?|xoa\s*(?:bo)?)\b",
     re.IGNORECASE | re.UNICODE,
 )
+
+
+def handle_targeted_edit_turn(
+    question: str,
+    form_fields: list[dict],
+    collected_data: dict,
+    flow_state: dict,
+    *,
+    is_form_complete: bool,
+    last_asked_field: dict | None = None,
+) -> dict | None:
+    """Handle single-field edits deterministically, asking to clarify when >= 2 matching fields exist.
+
+    Returns None when the message is not a targeted edit (or should fall through to the LLM),
+    otherwise returns {"reply": str, "is_complete": bool, "keep_last_asked": bool}.
+    """
+    from backend.app.rag.agent import (
+        get_validation_error_message,
+        is_auto_fill_field,
+        normalize_field_value,
+        quick_validate_value,
+    )
+
+    field_map = {str(f.get("key") or ""): f for f in (form_fields or []) if isinstance(f, dict)}
+    personal_fields = order_fields([f for f in (form_fields or []) if not is_auto_fill_field(f)])
+
+    def _resume_suffix() -> tuple[str, bool]:
+        missing = get_missing_fields(personal_fields, collected_data)
+        if not missing:
+            return (
+                " Bạn có thể nhấn nút **\"Xem & Chỉnh sửa biểu mẫu\"** để kiểm tra và tải xuống.",
+                True,
+            )
+        next_f = (
+            field_map.get(str(last_asked_field.get("key") or ""))
+            if last_asked_field and str(last_asked_field.get("key") or "") in {str(m.get("key") or "") for m in missing}
+            else missing[0]
+        ) or missing[0]
+        next_q = build_polished_question(next_f, is_first=False, all_fields=personal_fields)
+        return f"\n\n---\n💬 **Quay lại biểu mẫu:** {next_q}", False
+
+    def _apply_candidate_value(candidate: dict, raw_val: str) -> dict | None:
+        if candidate.get("kind") == "composite":
+            comp_id = str(candidate.get("composite_group_id") or "")
+            members = get_composite_group_members(form_fields, candidate.get("key") or "")
+            det_comp = extract_composite_address_deterministic(raw_val, members)
+            if not det_comp:
+                return None  # Let LLM split unusual non-standard address
+            for m in members:
+                mk = str(m.get("key") or "")
+                if mk in det_comp:
+                    norm_cv = normalize_field_value(field_map[mk], det_comp[mk])
+                    if is_auto_fill_field(field_map[mk]) or quick_validate_value(field_map[mk], norm_cv):
+                        collected_data[mk] = norm_cv
+                elif mk:
+                    collected_data[mk] = "__SKIPPED__"
+            finalize_composite_group_turn(form_fields, comp_id, collected_data)
+            flow_state.pop("pending_edit", None)
+            new_flow = apply_flow_rules(form_fields, collected_data, flow_state)
+            flow_state["branch_skipped_keys"] = new_flow["branch_skipped_keys"]
+            flow_state["group_skipped_keys"] = new_flow["group_skipped_keys"]
+            apply_calculated_fields(form_fields, collected_data)
+            suffix, done_flag = _resume_suffix()
+            return {
+                "reply": f"Dạ, tôi đã cập nhật {candidate['display_name']} thành **{raw_val.strip()}** vào biểu mẫu.{suffix}",
+                "is_complete": done_flag,
+                "keep_last_asked": True,
+            }
+
+        target_key = str(candidate.get("key") or "")
+        fdef = field_map.get(target_key)
+        if not fdef or fdef.get("value_source") == "formula":
+            return None
+
+        if not fdef.get("required") and not is_boolean_like_field(fdef) and is_explicit_skip_reply(raw_val):
+            collected_data[target_key] = "__SKIPPED__"
+            flow_state.pop("pending_edit", None)
+            new_flow = apply_flow_rules(form_fields, collected_data, flow_state)
+            flow_state["branch_skipped_keys"] = new_flow["branch_skipped_keys"]
+            flow_state["group_skipped_keys"] = new_flow["group_skipped_keys"]
+            apply_calculated_fields(form_fields, collected_data)
+            suffix, done_flag = _resume_suffix()
+            return {
+                "reply": f"Dạ, tôi đã để trống {candidate['display_name']} trên biểu mẫu.{suffix}",
+                "is_complete": done_flag,
+                "keep_last_asked": True,
+            }
+
+        norm_val = normalize_field_value(fdef, raw_val)
+        if not is_auto_fill_field(fdef) and not quick_validate_value(fdef, norm_val):
+            err_msg = get_validation_error_message(fdef, norm_val) or "Giá trị vừa nhập chưa hợp lệ, bạn vui lòng nhập lại nhé!"
+            flow_state["pending_edit"] = {
+                "mode": "awaiting_value",
+                "candidate": candidate,
+            }
+            return {
+                "reply": err_msg,
+                "is_complete": is_form_complete,
+                "keep_last_asked": True,
+            }
+
+        collected_data[target_key] = norm_val
+        flow_state.pop("pending_edit", None)
+        new_flow = apply_flow_rules(form_fields, collected_data, flow_state)
+        flow_state["branch_skipped_keys"] = new_flow["branch_skipped_keys"]
+        flow_state["group_skipped_keys"] = new_flow["group_skipped_keys"]
+        apply_calculated_fields(form_fields, collected_data)
+        suffix, done_flag = _resume_suffix()
+        return {
+            "reply": f"Dạ, tôi đã cập nhật {candidate['display_name']} thành **{norm_val}** vào biểu mẫu.{suffix}",
+            "is_complete": done_flag,
+            "keep_last_asked": True,
+        }
+
+    # 1. Đang chờ người dùng chọn mục hoặc nhập giá trị sửa ở lượt trước
+    pending = flow_state.get("pending_edit")
+    if isinstance(pending, dict):
+        if is_cancel_edit_reply(question):
+            flow_state.pop("pending_edit", None)
+            suffix, done_flag = _resume_suffix()
+            return {
+                "reply": f"Dạ, tôi đã hủy thao tác chỉnh sửa và giữ nguyên dữ liệu cũ.{suffix}",
+                "is_complete": done_flag,
+                "keep_last_asked": True,
+            }
+
+        if pending.get("mode") == "awaiting_choice":
+            candidates = pending.get("candidates") or []
+            chosen = resolve_pending_edit_choice(question, candidates)
+            if not chosen:
+                return {
+                    "reply": "Tôi chưa rõ bạn chọn mục nào. " + build_edit_disambiguation_question(
+                        pending.get("category_label") or "thông tin",
+                        candidates,
+                        pending.get("new_value"),
+                    ),
+                    "is_complete": is_form_complete,
+                    "keep_last_asked": True,
+                }
+            pending_val = pending.get("new_value")
+            if pending_val:
+                return _apply_candidate_value(chosen, str(pending_val))
+            flow_state["pending_edit"] = {"mode": "awaiting_value", "candidate": chosen}
+            cur = f" (hiện tại: `{chosen['current_value']}`)" if chosen.get("current_value") else ""
+            return {
+                "reply": f"Bạn muốn đổi {chosen['display_name']}{cur} thành giá trị nào ạ?",
+                "is_complete": is_form_complete,
+                "keep_last_asked": True,
+            }
+
+        if pending.get("mode") == "awaiting_value":
+            candidate = pending.get("candidate")
+            if isinstance(candidate, dict):
+                return _apply_candidate_value(candidate, question)
+
+    # 2. Yêu cầu sửa mới (cả khi đang điền dở lẫn sau khi hoàn thành)
+    parsed = parse_edit_request(question, form_fields, collected_data)
+    if not parsed:
+        return None
+
+    if parsed["status"] == "ambiguous":
+        flow_state["pending_edit"] = {
+            "mode": "awaiting_choice",
+            "category_label": parsed["category_label"],
+            "candidates": parsed["candidates"],
+            "new_value": parsed.get("new_value"),
+        }
+        return {
+            "reply": build_edit_disambiguation_question(
+                parsed["category_label"],
+                parsed["candidates"],
+                parsed.get("new_value"),
+            ),
+            "is_complete": is_form_complete,
+            "keep_last_asked": True,
+        }
+
+    # status == "resolved"
+    candidate = parsed["candidate"]
+    new_val = parsed.get("new_value")
+    if not new_val:
+        flow_state["pending_edit"] = {"mode": "awaiting_value", "candidate": candidate}
+        cur = f" (hiện tại: `{candidate['current_value']}`)" if candidate.get("current_value") else ""
+        return {
+            "reply": f"Bạn muốn đổi {candidate['display_name']}{cur} thành giá trị nào ạ?",
+            "is_complete": is_form_complete,
+            "keep_last_asked": True,
+        }
+
+    return _apply_candidate_value(candidate, str(new_val))
 
 
 def is_explicit_skip_reply(text: str) -> bool:
@@ -529,53 +724,69 @@ async def _execute_chat(
             active_form = await db.scalar(select(FormSchema).where(FormSchema.id == form_id))
 
             # ── Nếu form đã hoàn thành trước đó:
-            #    - Hỏi pháp lý/thủ tục → cho qua RAG (vẫn giữ nguyên biểu mẫu đã hoàn thành)
+            #    - Đang chờ chọn mục / nhập giá trị sửa (pending_edit) → tiếp tục luồng sửa
+            #    - Yêu cầu mở biểu mẫu KHÁC → chuyển sang biểu mẫu mới
             #    - Yêu cầu sửa/đổi thông tin → cho vào luồng form để cập nhật lại collected_data
+            #    - Hỏi pháp lý/thủ tục → cho qua RAG (vẫn giữ nguyên biểu mẫu đã hoàn thành)
             #    - Tin nhắn thông thường → nhắc mở & tải biểu mẫu
             if conv_record.state.get("is_complete") and active_form:
-                if _POST_COMPLETION_EDIT_RE.search(request.question):
+                if flow_state.get("pending_edit") or _POST_COMPLETION_EDIT_RE.search(request.question):
                     post_completion_edit = True
                     last_asked_field = None
-                elif (
-                    detect_explicit_chat_mode(request.question) == "rag"
-                    or detect_digression(request.question) == "ASK_LEGAL"
-                ):
-                    is_form_intent = False
                 else:
-                    user_msg = Message(
-                        id=str(uuid.uuid4()),
-                        conversation_id=conversation_id,
-                        role="user",
-                        content=request.question,
-                    )
-                    db.add(user_msg)
+                    forms_result = await db.execute(select(FormSchema).where(FormSchema.is_active == True))
+                    all_active_forms = forms_result.scalars().all()
+                    new_form_match = match_form_intent(request.question, all_active_forms) if all_active_forms else None
+                    if new_form_match and str(new_form_match.id) != str(active_form.id):
+                        logger.info(f"Switching completed form '{active_form.name}' -> new form '{new_form_match.name}'")
+                        active_form = new_form_match
+                        collected_data = {}
+                        flow_state = {}
+                        last_asked_field = None
+                        invalid_fields = []
+                        conv_record.state = {"active_form_id": str(active_form.id), "collected_data": {}, "flow_state": {}}
+                        flag_modified(conv_record, "state")
+                        await db.flush()
+                    elif (
+                        detect_explicit_chat_mode(request.question) == "rag"
+                        or detect_digression(request.question) == "ASK_LEGAL"
+                    ):
+                        is_form_intent = False
+                    else:
+                        user_msg = Message(
+                            id=str(uuid.uuid4()),
+                            conversation_id=conversation_id,
+                            role="user",
+                            content=request.question,
+                        )
+                        db.add(user_msg)
 
-                    answer_text = "Biểu mẫu của bạn đã hoàn thành! Bạn có thể nhấn nút **\"Xem & Chỉnh sửa biểu mẫu\"** phía trên để xem lại và tải xuống. Nếu cần sửa trường nào hoặc hỏi thêm quy định pháp luật, bạn cứ nhắn trực tiếp cho tôi nhé."
-                    assistant_msg = Message(
-                        id=str(uuid.uuid4()),
-                        conversation_id=conversation_id,
-                        role="assistant",
-                        content=answer_text,
-                        intent="form_filling",
-                    )
-                    db.add(assistant_msg)
-                    conv_record.updated_at = datetime.utcnow()
-                    await db.commit()
+                        answer_text = "Biểu mẫu của bạn đã hoàn thành! Bạn có thể nhấn nút **\"Xem & Chỉnh sửa biểu mẫu\"** phía trên để xem lại và tải xuống. Nếu cần sửa trường nào hoặc hỏi thêm quy định pháp luật, bạn cứ nhắn trực tiếp cho tôi nhé."
+                        assistant_msg = Message(
+                            id=str(uuid.uuid4()),
+                            conversation_id=conversation_id,
+                            role="assistant",
+                            content=answer_text,
+                            intent="form_filling",
+                        )
+                        db.add(assistant_msg)
+                        conv_record.updated_at = datetime.utcnow()
+                        await db.commit()
 
-                    return ChatResponse(
-                        answer=answer_text,
-                        citations=[],
-                        confidence=1.0,
-                        intent="form_filling",
-                        procedure_type=active_form.procedure_type,
-                        conversation_id=conversation_id,
-                        message_id=assistant_msg.id,
-                        latency_ms=0,
-                        is_fallback=False,
-                        form_completed=True,
-                        form_id=str(active_form.id),
-                        collected_data=collected_data,
-                    )
+                        return ChatResponse(
+                            answer=answer_text,
+                            citations=[],
+                            confidence=1.0,
+                            intent="form_filling",
+                            procedure_type=active_form.procedure_type,
+                            conversation_id=conversation_id,
+                            message_id=assistant_msg.id,
+                            latency_ms=0,
+                            is_fallback=False,
+                            form_completed=True,
+                            form_id=str(active_form.id),
+                            collected_data=collected_data,
+                        )
             # ─────────────────────────────────────────────────────────────────────
         else:
             # Chỉ gọi Gemini để định tuyến khi người dùng thực sự có ý định
@@ -729,6 +940,71 @@ Quy tắc phân biệt chặt chẽ:
             )
 
             field_map: dict = {f.get("key", ""): f for f in (active_form.fields or [])}
+            before_edit_snapshot: dict = dict(collected_data)
+
+            # ── SMART EDIT DISAMBIGUATION (tránh sửa nhầm khi biểu mẫu có nhiều trường cùng loại) ──
+            targeted_edit = handle_targeted_edit_turn(
+                request.question,
+                active_form.fields or [],
+                collected_data,
+                flow_state,
+                is_form_complete=bool(conv_record.state and conv_record.state.get("is_complete")),
+                last_asked_field=last_asked_field,
+            )
+            if targeted_edit is not None:
+                from backend.app.rag.agent import FormExtractionResult
+                flow_state["form_intro_shown"] = form_intro_shown
+                conv_record.state = {
+                    "active_form_id": str(active_form.id),
+                    "collected_data": collected_data,
+                    "is_complete": targeted_edit["is_complete"],
+                    "last_asked_field": last_asked_field if targeted_edit.get("keep_last_asked") else None,
+                    "invalid_fields": invalid_fields,
+                    "flow_state": flow_state,
+                }
+                flag_modified(conv_record, "state")
+                await db.commit()
+                result = FormExtractionResult(
+                    extracted_fields=[],
+                    is_complete=targeted_edit["is_complete"],
+                    assistant_reply=targeted_edit["reply"],
+                    next_field_key=None,
+                    next_field_name=None,
+                )
+                answer_text = targeted_edit["reply"]
+                intent_val = "form_filling"
+                procedure_val = active_form.procedure_type
+                latency_ms = int((time.time() - start_time) * 1000)
+                assistant_msg = Message(
+                    id=str(uuid.uuid4()),
+                    conversation_id=conversation_id,
+                    role="assistant",
+                    content=answer_text,
+                    intent=intent_val,
+                    retrieved_chunks=[],
+                    citations=[],
+                    confidence=1.0,
+                    latency_ms=latency_ms,
+                    is_fallback=False,
+                )
+                db.add(assistant_msg)
+                conv_record.updated_at = datetime.utcnow()
+                await db.commit()
+                return ChatResponse(
+                    answer=answer_text,
+                    citations=[],
+                    confidence=1.0,
+                    intent=intent_val,
+                    procedure_type=procedure_val,
+                    conversation_id=conversation_id,
+                    message_id=assistant_msg.id,
+                    latency_ms=latency_ms,
+                    is_fallback=False,
+                    form_completed=targeted_edit["is_complete"],
+                    form_id=str(active_form.id),
+                    collected_data=collected_data,
+                )
+
             raw_det_fields = extract_multi_fields_deterministic(request.question, active_form.fields or [])
             det_fields: dict = {}
             for det_k, det_v in raw_det_fields.items():
@@ -898,11 +1174,31 @@ Quy tắc phân biệt chặt chẽ:
             if all_personal_filled:
                 logger.info("Ground-truth check: all personal fields filled → forcing is_complete=True")
                 from backend.app.rag.agent import FormExtractionResult
-                complete_msg = (
-                    "Dạ, tôi đã cập nhật lại thông tin vào biểu mẫu. Bạn có thể nhấn nút **\"Xem & Chỉnh sửa biểu mẫu\"** để kiểm tra và tải xuống."
-                    if post_completion_edit
-                    else "Dạ, tôi đã thu thập đủ thông tin cần thiết để hoàn thiện biểu mẫu. Biểu mẫu của bạn đã sẵn sàng để xem và tải xuống."
-                )
+                if post_completion_edit:
+                    changed_items = [
+                        (field_map[k], collected_data[k])
+                        for k in collected_data
+                        if k in field_map
+                        and not field_map[k].get("is_virtual")
+                        and before_edit_snapshot.get(k) != collected_data.get(k)
+                        and collected_data.get(k) != "__SKIPPED__"
+                    ]
+                    if changed_items:
+                        summary = ", ".join(
+                            f"**{format_field_display_name(f)}** → **{v}**"
+                            for f, v in changed_items[:4]
+                        )
+                        complete_msg = (
+                            f"Dạ, tôi đã cập nhật {summary} vào biểu mẫu. "
+                            "Bạn có thể nhấn nút **\"Xem & Chỉnh sửa biểu mẫu\"** để kiểm tra và tải xuống."
+                        )
+                    else:
+                        complete_msg = (
+                            "Bạn muốn sửa mục nào và đổi thành giá trị gì ạ? "
+                            "(Hoặc bạn có thể nhấn nút **\"Xem & Chỉnh sửa biểu mẫu\"** phía trên để chỉnh trực tiếp từng ô trên biểu mẫu nhé.)"
+                        )
+                else:
+                    complete_msg = "Dạ, tôi đã thu thập đủ thông tin cần thiết để hoàn thiện biểu mẫu. Biểu mẫu của bạn đã sẵn sàng để xem và tải xuống."
                 result = FormExtractionResult(
                     extracted_fields=result.extracted_fields,
                     is_complete=True,
