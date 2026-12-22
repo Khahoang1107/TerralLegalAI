@@ -542,6 +542,8 @@ def prepend_group_introduction(fields, candidate_key, reply, introduced_groups):
             introduction = f"📌 **Phần {sec_name}:**"
     if not introduction:
         return reply, introduced
+    if not introduction.endswith((":", "?", ".", "!")):
+        introduction = f"{introduction}:"
     # The backend owns the introduction; avoid doubling it if an older agent
     # happens to include the exact configured text already.
     if introduction not in reply:

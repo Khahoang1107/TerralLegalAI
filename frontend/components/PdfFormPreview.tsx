@@ -611,7 +611,7 @@ function PageCanvas({
       {/* Zone overlays */}
       <div style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, pointerEvents: "none" }}>
         {pageZones.map((zone, i) => {
-          const idxStr = zone.idx.toString();
+          const idxStr = zone?.idx !== undefined && zone?.idx !== null ? String(zone.idx) : `${pageNumber}_${i}`;
           const isLabeled = !!labeledZones[idxStr];
           const isMergeSelected = mergeSelection.has(idxStr);
           const pred = aiPredictions[idxStr];

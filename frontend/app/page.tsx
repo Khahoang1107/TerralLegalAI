@@ -4294,8 +4294,14 @@ function FormsView() {
           showToast(`Đã dọn dẹp ${emptyKeys.size} trường rỗng!`, "success");
         };
 
-        const editVisualZones = physicalFields.flatMap((field) =>
-          (Array.isArray(field.visual_zones) ? field.visual_zones : []).map((zone: any) => ({ ...zone, field_key: field.key }))
+        const editVisualZones = physicalFields.flatMap((field, fieldIndex) =>
+          (Array.isArray(field.visual_zones) ? field.visual_zones : [])
+            .filter((zone: any) => zone && typeof zone === "object")
+            .map((zone: any, zoneIndex: number) => ({
+              ...zone,
+              idx: zone.idx ?? (fieldIndex * 1000 + zoneIndex + 1),
+              field_key: field.key,
+            }))
         );
         const editLabeledZones = Object.fromEntries(editVisualZones.map((zone: any) => [String(zone.idx), zone.field_key]));
         const editFieldDetails = Object.fromEntries(physicalFields.map((field, index) => [field.key, { num: index + 1, label: field.name || field.key }]));

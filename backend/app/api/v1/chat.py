@@ -241,7 +241,11 @@ def _format_choice_options_list(options: list[str]) -> str:
     return "\n" + "\n".join(lines) + "\n*(Bạn chỉ cần gõ số thứ tự hoặc tên phương án phù hợp nhé)*"
 
 
-def build_polished_question(field: dict, is_first: bool = False) -> str:
+def build_polished_question(
+    field: dict,
+    is_first: bool = False,
+    all_fields: list[dict] | None = None,
+) -> str:
     from backend.app.rag.agent import get_friendly_name
     from backend.app.core.form_flow import is_internal_group_label
 
@@ -284,7 +288,7 @@ def build_polished_question(field: dict, is_first: bool = False) -> str:
         elif any(k in fn_lower for k in ["đồng sở hữu"]):
             q = "thửa đất này có thuộc diện **đồng sở hữu (nhiều người đứng tên)** không ạ? *(Có / Không)*"
         elif any(k in fn_lower for k in ["lần đầu"]):
-            q = "đây là **lần kê khai đầu tiên** của bạn có phải không ạ? *(Có / Không)*"
+            q = "tờ khai này là **kê khai lần đầu** (không phải khai bổ sung) có phải không ạ? *(Có / Không)*"
         elif any(k in fn_lower for k in ["bổ sung"]):
             q = "đây là **hồ sơ kê khai bổ sung** có phải không ạ? *(Có / Không)*"
         elif fn_lower.startswith(("có", "phải", "được", "đồng ý")):
@@ -301,7 +305,23 @@ def build_polished_question(field: dict, is_first: bool = False) -> str:
     sec_context = ""
     if raw_sec and not is_internal_group_label(raw_sec):
         norm_core = re.sub(r"\s+", " ", fn_lower)
-        if norm_core in _AMBIGUOUS_REPEATED_FIELD_NAMES and raw_sec.lower() not in fn_lower:
+        # Chỉ gắn thêm *(mục ...)* khi tên trường dễ trùng lặp và thực sự lặp lại trong biểu mẫu
+        # (hoặc khi caller không truyền danh sách all_fields để tương thích ngược).
+        is_repeated_in_form = True
+        if all_fields is not None:
+            same_label_count = sum(
+                1
+                for other in all_fields
+                if isinstance(other, dict)
+                and not other.get("is_virtual")
+                and re.sub(
+                    r"\s+",
+                    " ",
+                    _clean_question_label(get_friendly_name(other).strip(), is_opt=not other.get("required"))[0].lower(),
+                ) == norm_core
+            )
+            is_repeated_in_form = same_label_count > 1
+        if is_repeated_in_form and norm_core in _AMBIGUOUS_REPEATED_FIELD_NAMES and raw_sec.lower() not in fn_lower:
             sec_context = f" *(mục {raw_sec})*"
 
     note_suffix = f" *({paren_note})*" if paren_note else ""
@@ -314,10 +334,12 @@ def build_polished_question(field: dict, is_first: bool = False) -> str:
     elif any(k in fn_lower for k in ["mã số thuế", "mst"]):
         q = f"bạn vui lòng cho biết {bold_label} là bao nhiêu ạ?{opt_suffix}"
     elif any(k in fn_lower for k in ["cccd", "cmnd", "căn cước", "giấy tờ nhân thân", "số định danh", "hộ chiếu"]):
-        cccd_hint = " *(đủ 12 chữ số)*" if ("cccd" in fn_lower or "giấy tờ nhân thân" in fn_lower) and "hộ chiếu" not in fn_lower else ""
-        q = f"cho tôi xin {bold_label} nhé?{cccd_hint}{opt_suffix}"
+        cccd_hint = " *(số CCCD gồm đúng 12 chữ số)*" if ("cccd" in fn_lower or "giấy tờ nhân thân" in fn_lower) and "hộ chiếu" not in fn_lower else ""
+        q = f"bạn vui lòng cung cấp {bold_label} nhé?{cccd_hint}{opt_suffix}"
     elif any(k in fn_lower for k in ["điện thoại", "sđt", "phone", "fax"]):
-        q = f"cho tôi xin số {bold_label} nhé?{opt_suffix}"
+        has_so_prefix = fn_lower.startswith(("số ", "so ", "sđt"))
+        phone_prefix = "" if has_so_prefix else "số "
+        q = f"bạn vui lòng cho biết {phone_prefix}{bold_label} nhé?{opt_suffix}"
     elif any(k in fn_lower for k in ["email", "hộp thư", "thư điện tử"]):
         q = f"bạn có **{core_label}**{sec_context} không ạ? *(ví dụ: ten@gmail.com; nếu không có có thể bỏ qua)*"
     elif any(k in fn_lower for k in ["ngày", "thời điểm", "tháng"]) and not fn_lower.startswith("kỳ tính thuế"):
@@ -325,7 +347,10 @@ def build_polished_question(field: dict, is_first: bool = False) -> str:
     elif fn_lower.startswith("kỳ tính thuế") or "năm" in fn_lower:
         q = f"{bold_label} là năm nào ạ?{opt_suffix}"
     elif any(k in fn_lower for k in ["họ và tên", "họ tên", "tên người", "tên tổ chức", "người nộp thuế", "người sử dụng", "đại lý thuế", "chủ dự án"]) and not any(ex in fn_lower for ex in ["hợp đồng", "địa chỉ"]):
-        q = f"bạn vui lòng cho biết {bold_label} là ai / đơn vị nào ạ?{opt_suffix}"
+        if any(k in fn_lower for k in ["tổ chức", "đại lý", "chủ dự án", "cơ quan", "đơn vị"]):
+            q = f"bạn vui lòng cho biết {bold_label} (cá nhân hoặc tổ chức) nhé?{opt_suffix}"
+        else:
+            q = f"bạn vui lòng cho biết {bold_label} đầy đủ nhé?{opt_suffix}"
     elif any(k in fn_lower for k in ["diện tích"]):
         unit_hint = "" if ("m2" in fn_lower or "m²" in fn_lower) else " *(m²)*"
         q = f"{bold_label} là bao nhiêu{unit_hint} ạ?{opt_suffix}"
@@ -405,6 +430,7 @@ async def _execute_chat(
             detect_digression,
             detect_explicit_chat_mode,
             detect_out_of_scope,
+            is_legal_lookup_question,
             match_form_intent,
         )
         if detect_out_of_scope(request.question):
@@ -569,7 +595,7 @@ async def _execute_chat(
                 conv_record.state = {"active_form_id": str(active_form.id), "collected_data": {}, "flow_state": {}}
                 flag_modified(conv_record, "state")
                 await db.flush()
-            elif available_forms:
+            elif available_forms and not is_legal_lookup_question(request.question):
                 # ── TẦNG 2: MỞ RỘNG TỪ KHÓA ĐỜI THƯỜNG VÀ DÙNG GEMINI ROUTER THÔNG MINH ──
                 form_intent_markers = (
                     "điền mẫu", "điền biểu mẫu", "điền đơn", "kê khai", "tạo đơn",
@@ -578,7 +604,7 @@ async def _execute_chat(
                     "khai thuế", "làm thuế", "nộp thuế", "tự khai", "khai báo",
                     "giúp tôi khai", "muốn khai", "cần khai", "cho tôi khai",
                     "giúp tôi điền", "muốn điền", "cần điền", "cho tôi điền",
-                    "hướng dẫn khai", "hướng dẫn điền", "hỗ trợ khai", "hỗ trợ điền",
+                    "hỗ trợ khai", "hỗ trợ điền",
                     "viết đơn", "soạn đơn", "soạn tờ khai", "lập tờ khai", "nhập tờ khai",
                 )
                 has_form_title_keyword = any(
@@ -595,21 +621,26 @@ async def _execute_chat(
                     
                     form_list_str = "\n".join([f"- ID: {f.id} | Tên: {f.name} | Loại thủ tục: {f.procedure_type}" for f in available_forms])
                     router_prompt = f"""Bạn là bộ định tuyến ý định cho hệ thống thủ tục đất đai.
-Nhiệm vụ: Phân tích câu hỏi của người dùng (bằng ngôn ngữ đời thường) và xác định xem người dùng có muốn BẮT ĐẦU ĐIỀN / KHAI một biểu mẫu hay không.
+Nhiệm vụ: Phân biệt rõ người dùng muốn **BẮT ĐẦU ĐIỀN / LẬP BIỂU MẪU** (`form`) hay chỉ muốn **TRA CỨU QUY ĐỊNH / HỎI THÔNG TIN** (`rag`).
 
 Danh sách các biểu mẫu hiện có trong hệ thống:
 {form_list_str}
 
-Bảng đối chiếu ngôn ngữ đời thường và biểu mẫu pháp lý:
-- "khai thuế", "khai thuế phi nông nghiệp", "khai thuế đất", "nộp thuế đất" -> Tờ khai thuế phi nông nghiệp
-- "sang tên", "chuyển nhượng", "tặng cho", "đổi sổ đỏ", "đăng ký biến động", "mẫu 18" -> Đơn đăng ký biến động
-- "khai trước bạ", "lệ phí trước bạ" -> Tờ khai lệ phí trước bạ
+Bảng đối chiếu ngôn ngữ đời thường và 4 biểu mẫu:
+- "đăng ký biến động", "mẫu 18", "sang tên", "đổi sổ đỏ", "cấp đổi sổ", "chuyển nhượng đất", "tặng cho đất" (yêu cầu làm/điền đơn) -> Đơn đăng ký biến động, mẫu số 18
+- "khai thuế phi nông nghiệp", "khai thuế đất", "nộp thuế đất", "04/TK-SDDPNN" -> Tờ khai thuế phi nông nghiệp
+- "khai trước bạ", "lệ phí trước bạ", "01/LPTB" -> Tờ khai lệ phí trước bạ
+- "khai thuế thu nhập cá nhân", "thuế TNCN", "thuế bán nhà", "thuế chuyển nhượng bất động sản", "03/BĐS-TNCN" -> Tờ khai thuế thu nhập cá nhân
 
 Câu hỏi người dùng: "{request.question}"
 
-Yêu cầu:
-- Nếu người dùng có ý định điền/khai một biểu mẫu trong danh sách (dù dùng từ đời thường như "khai thuế", "giúp tôi khai", "điền đơn"...), hãy trả về JSON: {{"intent": "form", "form_id": "<id_của_biểu_mẫu>"}}
-- Nếu người dùng chỉ muốn hỏi luật, tra cứu thông tin (ví dụ: "thủ tục gồm những gì?", "thuế suất bao nhiêu?"), hãy trả về JSON: {{"intent": "rag", "form_id": null}}
+Quy tắc phân biệt chặt chẽ:
+1. Trả về `{{"intent": "form", "form_id": "<id_của_biểu_mẫu>"}}` CHỈ KHI người dùng yêu cầu trực tiếp điền, kê khai, tạo, lập, soạn một biểu mẫu cụ thể trong danh sách.
+2. Trả về `{{"intent": "rag", "form_id": null}}` trong TẤT CẢ các trường hợp hỏi thông tin, gồm:
+   - Hỏi thành phần hồ sơ, giấy tờ cần chuẩn bị, quy trình/các bước thực hiện.
+   - Hỏi thuế suất, lệ phí, cách tính thuế, đối tượng miễn/giảm thuế.
+   - Hỏi thời hạn nộp, địa điểm nộp, cơ quan giải quyết, mức phạt chậm nộp.
+   - Hỏi hướng dẫn cách ghi/cách điền lý thuyết, hỏi mẫu đơn nào phù hợp, hoặc hỏi có bắt buộc/có cần làm biểu mẫu đó không.
 """
                     try:
                         router_client = genai.Client(api_key=settings.gemini_api_key)
@@ -910,7 +941,7 @@ Yêu cầu:
                             if members and not next_field.get("depends_on"):
                                 next_reply = build_one_of_choice_question(members)
                             else:
-                                next_reply = build_polished_question(next_field, is_first=False)
+                                next_reply = build_polished_question(next_field, is_first=False, all_fields=personal_fields)
 
                     result = FormExtractionResult(
                         extracted_fields=result.extracted_fields,
@@ -976,13 +1007,18 @@ Yêu cầu:
                     if members and not asked_field.get("depends_on"):
                         result.assistant_reply = build_one_of_choice_question(members)
                     else:
-                        result.assistant_reply = f"Để bắt đầu, {build_polished_question(asked_field, is_first=True)}"
+                        result.assistant_reply = f"Để bắt đầu, {build_polished_question(asked_field, is_first=True, all_fields=personal_fields)}"
                 elif not is_digression_reply and not is_retry_reply and (
                     is_bool_like
                     or ("là gì" in result.assistant_reply.lower() and not any(k in fn_lower for k in ["số nhà", "đường", "tổ", "thôn", "ngõ", "hẻm"]))
+                    or (
+                        any(k in fn_lower for k in ["cccd", "căn cước", "giấy tờ nhân thân", "số định danh"])
+                        and not any(ex in fn_lower for ex in ["ngày cấp", "nơi cấp", "cơ quan cấp", "hộ chiếu"])
+                        and "12" not in result.assistant_reply
+                    )
                 ):
-                    # Chuẩn hóa ngay câu hỏi Có/Không hoặc câu hỏi ngô nghê do LLM sinh ra
-                    result.assistant_reply = build_polished_question(asked_field, is_first=False)
+                    # Chuẩn hóa ngay câu hỏi Có/Không, câu hỏi ngô nghê do LLM sinh ra, hoặc trường CCCD thiếu gợi ý 12 số
+                    result.assistant_reply = build_polished_question(asked_field, is_first=False, all_fields=personal_fields)
                 elif not is_digression_reply and str(asked_field.get("type") or "").lower() == "choice":
                     opts = [str(o).strip() for o in (asked_field.get("options") or []) if str(o).strip()]
                     if opts and sum(1 for o in opts if o.casefold() in result.assistant_reply.casefold()) < len(opts):

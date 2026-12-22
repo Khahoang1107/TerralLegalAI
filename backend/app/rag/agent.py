@@ -792,7 +792,8 @@ Sau khi tổng hợp tất cả dữ liệu (bao gồm collected_data cũ + các
   + Ví dụ nếu hỏi về số, tiền, hoặc diện tích ("Số", "Diện tích", "Hạn mức"), hãy dùng "số mấy", "bao nhiêu", "là bao nhiêu". (VD: "Diện tích đất sử dụng đúng mục đích là bao nhiêu mét vuông ạ?")
   + Nếu hỏi về năm ("Năm cấp", "Kỳ tính thuế"), hãy dùng "năm nào", "năm bao nhiêu". (VD: "Kỳ tính thuế là năm bao nhiêu ạ?")
   + Nếu hỏi về ngày tháng ("Ngày sinh", "Ngày cấp"), hãy dùng "ngày mấy", "ngày bao nhiêu". (VD: "Ngày cấp CMND là ngày mấy ạ?")
-  + TUYỆT ĐỐI TRÁNH cách hỏi máy móc như "Bạn vui lòng cung cấp thông tin [Tên trường]". Hãy linh hoạt biến tấu câu hỏi cho giống ngữ điệu của một tư vấn viên thực thụ.
+  + Nếu hỏi về CCCD / Giấy tờ nhân thân: LUÔN gợi ý ngắn gọn *(số CCCD gồm đúng 12 chữ số)* để người dùng nhập đúng ngay lần đầu.
+  + Dùng giọng điệu lịch sự, nhất quán hành chính công ("Bạn vui lòng cho biết...", "Bạn vui lòng cung cấp..."), tránh cách nói suồng sã ("Cho tôi xin...") hoặc máy móc ("Bạn vui lòng cung cấp thông tin [Tên trường]").
   + TUYỆT ĐỐI KHÔNG nhắc tên kỹ thuật/nội bộ của hệ thống (như "Nhóm logic", "Cụm", "section_...", "field_...", "key") trong câu trả lời gửi người dùng.
 - Nếu trường bạn chuẩn bị hỏi là "Tùy chọn" (không bắt buộc): Hãy hỏi một cách TỰ NHIÊN, NGẮN GỌN và chỉ cần thêm mở ngoặc nhẹ nhàng (VD: "Đường/phố của thửa đất là gì ạ? (nếu không có, bạn có thể nói 'không có' hoặc 'bỏ qua')"). TUYỆT ĐỐI TRÁNH lặp lại câu văn máy móc dài dòng như "[Tên trường] là một trường tùy chọn, bạn có thể bỏ qua nếu chưa biết. Bạn vui lòng cung cấp thông tin [Tên trường] nhé?".
   → TUYỆT ĐỐI KHÔNG HỎI các trường đã có trong collected_data (trừ trường bị đánh dấu ⚠️).

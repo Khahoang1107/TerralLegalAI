@@ -44,9 +44,13 @@ def detect_explicit_chat_mode(question: str) -> ChatMode:
         "toi muon hoi thong tin", "toi dang hoi thong tin", "chuyen sang tra cuu",
         "toi muon tra cuu", "chi tra cuu", "khong phai dien bieu mau",
         "khong phai dien form", "hoi quy dinh", "hoi thu tuc",
+        "toi muon hoi luat", "chuyen sang hoi luat", "chi hoi luat",
     )
     if any(pattern in text for pattern in rag_patterns):
         return "rag"
+
+    if is_legal_lookup_question(question):
+        return "unknown"
 
     form_patterns = (
         "dien bieu mau", "dien form", "dien to khai", "dien don",
@@ -59,6 +63,53 @@ def detect_explicit_chat_mode(question: str) -> ChatMode:
         return "form"
 
     return "unknown"
+
+
+_LEGAL_INFO_MARKERS = (
+    # Hỏi thành phần hồ sơ, giấy tờ, trình tự, thủ tục
+    "nhung gi", "can nhung giay to", "can giay to", "giay to gi", "giay to nao",
+    "ho so gom", "ho so can", "can chuan bi", "thu tuc nao", "thu tuc gi",
+    "can lam gi", "phai lam gi", "dieu kien", "trinh tu", "cac buoc",
+    "huong dan thu tuc", "co quan nao", "mau don nao", "dung mau nao",
+    "to khai nao", "bieu mau nao", "gom nhung muc nao", "gom nhung phan nao",
+    "co nhung muc nao",
+    # Hỏi thuế suất, cách tính, miễn giảm, thời hạn, nơi nộp, xử phạt
+    "bao nhieu", "thue suat", "phan tram", "cach tinh", "tinh nhu the nao",
+    "tinh the nao", "tinh sao", "nop o dau", "o dau", "bao lau", "mat bao lau",
+    "thoi han", "han chot", "han nop", "khi nao", "cham nop", "muc phat", "bi phat",
+    "mien thue", "mien le phi", "duoc mien", "co duoc mien", "giam thue", "mien giam",
+    # Hỏi đối tượng, nghĩa vụ, cách ghi/cách điền lý thuyết, phân biệt
+    "ai phai", "doi tuong nao", "truong hop nao", "quy dinh",
+    "co duoc khong", "co phai", "co can", "co bat buoc",
+    "la gi", "the nao", "ra sao", "tai sao", "vi sao",
+    "cach dien", "cach ghi", "cach khai", "cach lap", "huong dan cach",
+    "khac nhau", "phan biet", "so sanh",
+)
+
+_EXPLICIT_FILL_ACTION_CUES = (
+    "dien bieu mau", "dien form", "dien to khai", "dien don", "dien mau",
+    "tao bieu mau", "tao to khai", "tao don", "lam to khai", "lam don",
+    "viet don", "soan don", "soan to khai", "lap to khai", "mo bieu mau",
+    "hoan thien bieu mau", "giup toi dien", "giup toi khai", "ho tro dien",
+    "ho tro khai", "muon dien", "muon khai", "can dien", "can khai",
+    "cho toi dien", "cho toi khai",
+)
+
+
+def is_legal_lookup_question(question: str) -> bool:
+    """Return True when the user is asking for legal/procedural info (RAG), not asking the AI to fill a form."""
+    if not question:
+        return False
+    q_plain = _plain(question)
+    if any(m in q_plain for m in _LEGAL_INFO_MARKERS):
+        return True
+    # "Hướng dẫn điền/khai ..." without an explicit request to start filling -> RAG guide
+    if any(p in q_plain for p in ("huong dan dien", "huong dan khai", "huong dan ghi", "huong dan lap")):
+        if not any(c in q_plain for c in ("giup toi dien", "giup toi khai", "dien giup toi", "khai giup toi", "bat dau dien")):
+            return True
+    if "?" in question and not any(c in q_plain for c in _EXPLICIT_FILL_ACTION_CUES):
+        return True
+    return False
 
 
 def detect_out_of_scope(question: str) -> bool:
@@ -105,65 +156,71 @@ def match_form_intent(question: str, available_forms: list) -> any:
     q_plain = _plain(question)
 
     # Nếu câu hỏi mang ý định tra cứu thông tin/thủ tục/quy định -> để RAG giải đáp
-    info_markers = [
-        "nhung gi", "can nhung giay to", "can giay to", "giay to gi", "giay to nao",
-        "ho so gom", "ho so can", "can chuan bi", "thu tuc nao", "thu tuc gi",
-        "can lam gi", "phai lam gi", "dieu kien", "trinh tu", "cac buoc",
-        "bao nhieu", "thue suat", "nop o dau", "o dau", "bao lau", "mat bao lau",
-        "thoi han", "quy dinh", "co duoc khong", "co phai", "co can",
-        "la gi", "the nao", "ra sao", "huong dan thu tuc", "co quan nao",
-        "mau don nao", "dung mau nao",
-    ]
-    if any(m in q_plain for m in info_markers):
+    if is_legal_lookup_question(question):
         return None
 
     # Yêu cầu có dấu hiệu hành động điền/tạo/kê khai biểu mẫu rõ ràng
     form_action_cues = [
         "dien", "ke khai", "khai thue", "khai phi nong nghiep", "khai truoc ba",
-        "giup toi khai", "muon khai", "can khai", "cho toi khai",
+        "khai le phi truoc ba", "khai phi truoc ba", "khai tncn",
+        "giup toi khai", "muon khai", "can khai", "cho toi khai", "ho tro khai", "ho tro dien",
         "lam don", "tao don", "viet don", "soan don",
         "lam to khai", "tao to khai", "lap to khai", "soan to khai",
         "tao bieu mau", "mo bieu mau", "hoan thien bieu mau",
         "lam thue dat", "nop thue dat", "to khai", "mau 18", "mau so 18", "don so 18",
+        "04/tk", "01/lptb", "03/bds",
     ]
     if not any(cue in q_plain for cue in form_action_cues):
         return None
 
-    # Nếu là câu hỏi có dấu '?' mà không có lệnh điền/tạo rõ ràng -> ưu tiên RAG
-    if "?" in question and not any(
-        cue in q_plain
-        for cue in ("dien", "tao don", "lam don", "tao to khai", "lam to khai", "giup toi khai", "ke khai", "khai thue")
-    ):
-        return None
-
     tncn_keywords = [
         "thu nhap ca nhan", "thua nhap ca nhan", "tncn", "03/bds", "bds-tncn",
+        "thue thu nhap", "thue chuyen nhuong", "thue ban nha", "thue ban dat",
+        "thue bds", "thue bat dong san",
+    ]
+    registration_tax_keywords = [
+        "truoc ba", "le phi truoc ba", "khai truoc ba", "to khai truoc ba",
+        "phi truoc ba", "01/lptb", "lptb",
     ]
     pnn_keywords = [
         "phi nong nghiep", "thue phi nong", "thue dat", "khai thue",
-        "ke khai thue", "to khai thue", "nop thue dat", "lam thue dat", "khai phi nong nghiep",
+        "ke khai thue", "to khai thue", "nop thue dat", "lam thue dat",
+        "khai phi nong nghiep", "04/tk-sddpnn", "04/tk", "sddpnn",
     ]
     transfer_keywords = [
         "bien dong", "mau 18", "mau so 18", "don so 18", "dang ky bien dong",
         "sang ten", "chuyen nhuong", "tang cho", "doi so do", "cap doi so",
     ]
-    registration_tax_keywords = [
-        "truoc ba", "le phi truoc ba", "khai truoc ba", "to khai truoc ba",
-    ]
 
-    for f in available_forms:
-        f_plain = _plain(f.name)
-        if "thu nhap ca nhan" in f_plain or "thua nhap ca nhan" in f_plain or "tncn" in f_plain:
-            if any(k in q_plain for k in tncn_keywords):
+    has_tncn = any(k in q_plain for k in tncn_keywords)
+    has_lptb = any(k in q_plain for k in registration_tax_keywords)
+    has_pnn = any(k in q_plain for k in pnn_keywords)
+    has_transfer = any(k in q_plain for k in transfer_keywords)
+
+    # Ưu tiên khớp theo độ đặc thù (không phụ thuộc thứ tự danh sách DB):
+    # 1. Thuế TNCN -> 2. Lệ phí trước bạ -> 3. Đơn đăng ký biến động (Mẫu 18) -> 4. Thuế phi nông nghiệp
+    if has_tncn:
+        for f in available_forms:
+            f_plain = _plain(f.name)
+            if "thu nhap ca nhan" in f_plain or "thua nhap ca nhan" in f_plain or "tncn" in f_plain:
                 return f
-        if "truoc ba" in f_plain:
-            if any(k in q_plain for k in registration_tax_keywords):
+
+    if has_lptb:
+        for f in available_forms:
+            f_plain = _plain(f.name)
+            if "truoc ba" in f_plain:
                 return f
-        if "phi nong nghiep" in f_plain:
-            if any(k in q_plain for k in pnn_keywords) and not any(k in q_plain for k in tncn_keywords):
+
+    if has_transfer and not has_tncn and not has_lptb:
+        for f in available_forms:
+            f_plain = _plain(f.name)
+            if "bien dong" in f_plain or "18" in f_plain:
                 return f
-        if "bien dong" in f_plain or "18" in f_plain:
-            if any(k in q_plain for k in transfer_keywords):
+
+    if has_pnn and not has_tncn and not has_lptb:
+        for f in available_forms:
+            f_plain = _plain(f.name)
+            if "phi nong nghiep" in f_plain:
                 return f
 
     return None
@@ -185,7 +242,8 @@ _LEGAL_QUESTION_PHRASES = re.compile(
     r"\b(cần\s*giấy\s*tờ|cần\s*chuẩn\s*bị|hồ\s*sơ\s*gồm|nộp\s*ở\s*đâu|"
     r"gửi\s*ở\s*đâu|nộp\s*tại\s*đâu|tại\s*sao|vì\s*sao|"
     r"giải\s*thích|cho\s*tôi\s*biết\s*về|tư\s*vấn|có\s*được\s*không|được\s*không|"
-    r"mất\s*bao\s*lâu|bao\s*lâu|quy\s*trình\s+như|thủ\s*tục\s+gồm|thủ\s*tục\s+như)\b",
+    r"mất\s*bao\s*lâu|bao\s*lâu|quy\s*trình\s+như|thủ\s*tục\s+gồm|thủ\s*tục\s+như|"
+    r"thì\s*sao|ghi\s*thế\s*nào|điền\s*(?:như\s*)?thế\s*nào|bị\s*phạt|ai\s*phải\s*nộp|có\s*được\s*miễn)\b",
     re.IGNORECASE | re.UNICODE,
 )
 
