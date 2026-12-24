@@ -725,7 +725,10 @@ def _build_render_context(
         if is_digit_box and not is_docx_export and mode != "template":
             context_data[_tvar] = " "
         elif _fmeta and _fmeta.get("type") == "boolean" and mode != "template":
-            context_data[_tvar] = "X" if _evaluate_checkbox_value(_fmeta, normalized) else "□"
+            if _tvar in pure_table_cell_vars:
+                context_data[_tvar] = "☒" if _evaluate_checkbox_value(_fmeta, normalized) else "☐"
+            else:
+                context_data[_tvar] = "X" if _evaluate_checkbox_value(_fmeta, normalized) else "□"
         elif _val not in ('', None, False):
             context_data[_tvar] = _val
         else:
@@ -742,6 +745,78 @@ def _build_render_context(
             context_data[_k] = _v
 
     return context_data
+
+
+def _polish_rendered_tables(doc) -> None:
+    """Format dense tax summary tables (such as Table [51] on 03/BĐS-TNCN) for clean printing.
+
+    Prevents mid-number line wrapping in narrow MST/tax columns ([51.3], [51.5], [51.6])
+    and centers boxed checkboxes (☒/☐) in [51.7] using DejaVu Sans so LibreOffice renders
+    crisp squares matching the rest of the official form.
+    """
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml import OxmlElement, parse_xml
+    from docx.oxml.ns import nsdecls, qn
+    from docx.shared import Pt
+
+    docx_obj = getattr(doc, "docx", doc)
+    for table in getattr(docx_obj, "tables", []):
+        if len(table.rows) < 3 or len(table.columns) < 8:
+            continue
+        row1_text = " ".join(c.text.strip() for c in table.rows[1].cells)
+        if "[51.1]" not in row1_text or "[51.7]" not in row1_text:
+            continue
+
+        for row in table.rows[2:]:
+            for ci, cell in enumerate(row.cells):
+                # Tighten horizontal cell padding so 10-digit MST & 8-figure amounts fit on 1 line
+                tcPr = cell._tc.get_or_add_tcPr()
+                old_mar = tcPr.find(qn("w:tcMar"))
+                if old_mar is not None:
+                    tcPr.remove(old_mar)
+                tcMar = OxmlElement("w:tcMar")
+                for side, val in (("top", 40), ("bottom", 40), ("left", 35), ("right", 35)):
+                    el = OxmlElement(f"w:{side}")
+                    el.set(qn("w:w"), str(val))
+                    el.set(qn("w:type"), "dxa")
+                    tcMar.append(el)
+                tcPr.append(tcMar)
+
+                # Vertical center for clean tabular alignment
+                old_va = tcPr.find(qn("w:vAlign"))
+                if old_va is not None:
+                    tcPr.remove(old_va)
+                tcPr.append(parse_xml(f'<w:vAlign {nsdecls("w")} w:val="center"/>'))
+
+                for p in cell.paragraphs:
+                    txt = p.text.strip()
+                    if ci in (0, 3, 6):
+                        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    elif ci in (4, 5):
+                        p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                    elif ci == 2:
+                        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+                    # Ensure [51.7] renders a crisp boxed checkbox (☒ or ☐) instead of bare X
+                    if ci == 6 and txt in ("X", "x", "☑", "☒", "□", "☐"):
+                        sym = "☒" if txt in ("X", "x", "☑", "☒") else "☐"
+                        if p.runs:
+                            p.runs[0].text = sym
+                            for r in p.runs[1:]:
+                                r.text = ""
+                        else:
+                            p.add_run(sym)
+                        for r in p.runs:
+                            r.font.name = "DejaVu Sans"
+                            r.font.size = Pt(11)
+                    else:
+                        for r in p.runs:
+                            if ci in (2, 4, 5):
+                                r.font.size = Pt(9)
+                            elif ci in (1, 7):
+                                r.font.size = Pt(9.5)
+                            else:
+                                r.font.size = Pt(9.5)
 
 
 def _render_checkbox_inside_first_visual_box(docx_path: str, checked: bool) -> None:
@@ -1623,6 +1698,7 @@ async def generate_form(
         jinja_tables = _find_jinja_table_indices(doc)
         doc.render(render_context)
         _populate_table_data(doc, payload.data, form, skip_table_indices=jinja_tables)
+        _polish_rendered_tables(doc)
         
         file_stream = io.BytesIO()
         doc.save(file_stream)
@@ -1770,6 +1846,7 @@ async def export_form(
         jinja_tables = _find_jinja_table_indices(doc)
         doc.render(render_dict)
         _populate_table_data(doc, payload_dict, form, skip_table_indices=jinja_tables)
+        _polish_rendered_tables(doc)
         
         temp_id = f"export_{uuid.uuid4().hex}"
         temp_dir = os.path.join("data", "exports")
@@ -1902,6 +1979,7 @@ async def preview_pdf_form(
             jinja_tables = _find_jinja_table_indices(doc)
             doc.render(preview_data)
             _populate_table_data(doc, payload, form, skip_table_indices=jinja_tables)
+            _polish_rendered_tables(doc)
             doc.save(output_docx)
             _deduplicate_docx_zip(output_docx)
         # Convert sang PDF bằng LibreOffice

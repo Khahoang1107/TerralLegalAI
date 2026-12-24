@@ -175,16 +175,23 @@ def _cleanup_template_tag_surroundings(document) -> None:
         changes = []
         for match in tag_re.finditer(text):
             start, end = match.span()
-            # 1. Strip leftover dot/ellipsis sequences immediately after {{ tag }}
-            #    and optionally ensure a single space before units like 'đồng' or 'm2'.
+            # 1. Strip leftover dot/ellipsis sequences immediately AFTER {{ tag }}
+            #    and optionally ensure a single space before units/words.
             m_dots = re.match(r'[.\u2026\u2025_]+', text[end:])
             after_dots_end = end + m_dots.end() if m_dots else end
             rest_after = text[after_dots_end:]
             needs_space_after = bool(re.match(r'^(?:đồng|m2|m²|\[|[A-Za-zÀ-ỹ])', rest_after, flags=re.IGNORECASE))
             if m_dots or needs_space_after:
                 changes.append((end - 1, after_dots_end, '} ' if needs_space_after else '}'))
-            # 2. Ensure a clean space before {{ tag }} if glued to ':' or a Vietnamese letter/digit
-            if start > 0 and re.match(r'[:A-Za-zÀ-ỹ0-9\)]', text[start - 1]):
+            # 2. Strip stray leading dot/ellipsis sequences immediately BEFORE {{ tag }}
+            #    (e.g. ":..{{ field }}" on [42.10]/[42.11]/[42.18]) and ensure clean space before {{ tag }}.
+            m_lead_dots = re.search(r'[.\u2026\u2025_]+$', text[:start])
+            before_dots_start = start - len(m_lead_dots.group(0)) if m_lead_dots else start
+            char_before = text[before_dots_start - 1] if before_dots_start > 0 else ''
+            needs_space_before = bool(char_before and re.match(r'[:A-Za-zÀ-ỹ0-9\)]', char_before))
+            if m_lead_dots:
+                changes.append((before_dots_start, start + 1, ' {' if needs_space_before else '{'))
+            elif needs_space_before:
                 changes.append((start, start + 1, ' {'))
         if changes:
             _replace_spans(paragraph, changes)
