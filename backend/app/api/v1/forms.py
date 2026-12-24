@@ -747,6 +747,29 @@ def _build_render_context(
     return context_data
 
 
+def _get_live_rendered_docx(doc: Any) -> Any:
+    """Return the underlying python-docx Document with a live _body pointer.
+
+    docxtpl.DocxTemplate.render() replaces doc.docx._element.body via map_tree(),
+    leaving python-docx's cached _Document__body pointing to the detached pre-render
+    body whenever tables/paragraphs were inspected before render() (e.g.
+    _find_jinja_table_indices). Never call doc.get_docx() after render() because
+    init_docx(reload=True) reloads the unrendered template from disk.
+    """
+    docx_obj = getattr(doc, "docx", doc)
+    if docx_obj is None:
+        return doc
+    cached_body = getattr(docx_obj, "_Document__body", None)
+    live_body = getattr(getattr(docx_obj, "_element", None), "body", None)
+    if (
+        cached_body is not None
+        and live_body is not None
+        and getattr(cached_body, "_body", None) is not live_body
+    ):
+        setattr(docx_obj, "_Document__body", None)
+    return docx_obj
+
+
 def _polish_rendered_tables(doc) -> None:
     """Format dense tax summary tables (such as Table [51] on 03/BĐS-TNCN) for clean printing.
 
@@ -759,23 +782,42 @@ def _polish_rendered_tables(doc) -> None:
     from docx.oxml.ns import nsdecls, qn
     from docx.shared import Pt
 
-    docx_obj = getattr(doc, "docx", doc)
+    def _set_run_font(run, font_name: str, size_pt: float) -> None:
+        run.font.name = font_name
+        run.font.size = Pt(size_pt)
+        rPr = run._r.get_or_add_rPr()
+        rFonts = rPr.find(qn("w:rFonts"))
+        if rFonts is None:
+            rFonts = OxmlElement("w:rFonts")
+            rPr.insert(0, rFonts)
+        for attr in ("ascii", "hAnsi", "cs", "eastAsia"):
+            rFonts.set(qn(f"w:{attr}"), font_name)
+
+    docx_obj = _get_live_rendered_docx(doc)
     for table in getattr(docx_obj, "tables", []):
-        if len(table.rows) < 3 or len(table.columns) < 8:
+        if len(table.rows) < 3:
             continue
-        row1_text = " ".join(c.text.strip() for c in table.rows[1].cells)
-        if "[51.1]" not in row1_text or "[51.7]" not in row1_text:
+        code_row_idx = None
+        for r_idx in range(min(4, len(table.rows))):
+            row_txt = " ".join(c.text.strip() for c in table.rows[r_idx].cells)
+            if "51.1" in row_txt and "51.7" in row_txt:
+                code_row_idx = r_idx
+                break
+        if code_row_idx is None:
             continue
 
-        for row in table.rows[2:]:
+        # Map each column index to its [51.x] code from the code row
+        col_codes = [c.text.strip() for c in table.rows[code_row_idx].cells]
+        for row in table.rows[code_row_idx + 1:]:
             for ci, cell in enumerate(row.cells):
+                code = col_codes[ci] if ci < len(col_codes) else ""
                 # Tighten horizontal cell padding so 10-digit MST & 8-figure amounts fit on 1 line
                 tcPr = cell._tc.get_or_add_tcPr()
                 old_mar = tcPr.find(qn("w:tcMar"))
                 if old_mar is not None:
                     tcPr.remove(old_mar)
                 tcMar = OxmlElement("w:tcMar")
-                for side, val in (("top", 40), ("bottom", 40), ("left", 35), ("right", 35)):
+                for side, val in (("top", 40), ("bottom", 40), ("left", 25), ("right", 25)):
                     el = OxmlElement(f"w:{side}")
                     el.set(qn("w:w"), str(val))
                     el.set(qn("w:type"), "dxa")
@@ -789,16 +831,20 @@ def _polish_rendered_tables(doc) -> None:
                 tcPr.append(parse_xml(f'<w:vAlign {nsdecls("w")} w:val="center"/>'))
 
                 for p in cell.paragraphs:
-                    txt = p.text.strip()
-                    if ci in (0, 3, 6):
-                        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                    elif ci in (4, 5):
-                        p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-                    elif ci == 2:
-                        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    p.paragraph_format.left_indent = Pt(0)
+                    p.paragraph_format.right_indent = Pt(0)
+                    p.paragraph_format.first_line_indent = Pt(0)
+                    p.paragraph_format.space_before = Pt(0)
+                    p.paragraph_format.space_after = Pt(0)
 
-                    # Ensure [51.7] renders a crisp boxed checkbox (☒ or ☐) instead of bare X
-                    if ci == 6 and txt in ("X", "x", "☑", "☒", "□", "☐"):
+                    txt = p.text.strip()
+                    if "51.1" in code or "51.3" in code or "51.4" in code or "51.7" in code:
+                        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    elif "51.5" in code or "51.6" in code:
+                        p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+
+                    # Ensure [51.7] renders a crisp centered boxed checkbox (☒ or ☐)
+                    if "51.7" in code and txt in ("X", "x", "☑", "☒", "□", "☐"):
                         sym = "☒" if txt in ("X", "x", "☑", "☒") else "☐"
                         if p.runs:
                             p.runs[0].text = sym
@@ -807,16 +853,15 @@ def _polish_rendered_tables(doc) -> None:
                         else:
                             p.add_run(sym)
                         for r in p.runs:
-                            r.font.name = "DejaVu Sans"
-                            r.font.size = Pt(11)
+                            _set_run_font(r, "DejaVu Sans", 12.0)
                     else:
                         for r in p.runs:
-                            if ci in (2, 4, 5):
-                                r.font.size = Pt(9)
-                            elif ci in (1, 7):
-                                r.font.size = Pt(9.5)
+                            if "51.3" in code or "51.5" in code or "51.6" in code:
+                                _set_run_font(r, "Times New Roman", 9.0)
+                            elif "51.8" in code:
+                                _set_run_font(r, "Times New Roman", 9.5)
                             else:
-                                r.font.size = Pt(9.5)
+                                _set_run_font(r, "Times New Roman", 10.0)
 
 
 def _render_checkbox_inside_first_visual_box(docx_path: str, checked: bool) -> None:
@@ -1507,7 +1552,8 @@ def _populate_table_data(
             })
 
     skip_set = skip_table_indices or set()
-    for ti, table in enumerate(doc.tables):
+    live_docx = _get_live_rendered_docx(doc)
+    for ti, table in enumerate(getattr(live_docx, "tables", [])):
         if ti in skip_set:
             continue
         if len(table.rows) >= 2 and any(re.search(r"\[\d+\.\d+\]", c.text) for c in table.rows[1].cells):
