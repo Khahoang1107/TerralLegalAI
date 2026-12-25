@@ -795,6 +795,27 @@ def _polish_rendered_tables(doc) -> None:
 
     docx_obj = _get_live_rendered_docx(doc)
     for table in getattr(docx_obj, "tables", []):
+        # Format 2-column official checkbox tables (e.g. [37]-[40], [44.1]-[44.2])
+        if len(table.rows) >= 2 and all(len(r.cells) == 2 for r in table.rows):
+            col1_vals = [r.cells[1].text.strip() for r in table.rows]
+            if col1_vals and all(v in ("☒", "☐", "□", "☑", "X", "x") for v in col1_vals):
+                for r in table.rows:
+                    cell = r.cells[1]
+                    for p in cell.paragraphs:
+                        txt = p.text.strip()
+                        if txt in ("☒", "☐", "□", "☑", "X", "x"):
+                            sym = "☒" if txt in ("X", "x", "☑", "☒") else "☐"
+                            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                            if p.runs:
+                                p.runs[0].text = sym
+                                for run in p.runs[1:]:
+                                    run.text = ""
+                            else:
+                                p.add_run(sym)
+                            for run in p.runs:
+                                _set_run_font(run, "DejaVu Sans", 12.0)
+                continue
+
         if len(table.rows) < 3:
             continue
         code_row_idx = None
@@ -1216,11 +1237,12 @@ def _overlay_form_controls(
         for field in order_fields(form.fields or []):
             if not _is_checkbox_field(field):
                 continue
+            if bound_keys and str(field.get("key") or "") in bound_keys:
+                continue
             is_checked = _evaluate_checkbox_value(field, payload)
             zones = [z for z in (field.get("visual_zones") or []) if isinstance(z, dict) and z.get("page")]
             if not zones:
-                if not (bound_keys and str(field.get("key") or "") in bound_keys):
-                    legacy_cb_values.append(is_checked)
+                legacy_cb_values.append(is_checked)
                 continue
             full_label = str(field.get("name") or "").strip()
             raw_label = re.sub(r"^\[\d+(?:\.\d+)*\]\s*", "", full_label).strip()
