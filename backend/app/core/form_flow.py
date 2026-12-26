@@ -919,8 +919,8 @@ def extract_composite_address_deterministic(
             )
     if "full_address" in slot_to_key and extracted_slots:
         if "ward" not in slot_to_key and ("district" in slot_to_key or "province" in slot_to_key):
-            # Keep only the local prefix (house/street/hamlet/ward) in [08] so district/province aren't duplicated
-            local_parts = [
+            # Keep only the local prefix (remaining + house/street/hamlet/ward) in [08] so district/province aren't duplicated
+            local_parts = list(remaining) + [
                 extracted_slots[s]
                 for s in ("house_number", "building", "alley", "street", "hamlet", "ward")
                 if extracted_slots.get(s)

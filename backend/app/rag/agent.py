@@ -618,7 +618,7 @@ class FormAgent:
 
         # ── Auto-fill fields display ──────────────────────────────────────────
         auto_fill_display = "\n".join([
-            f"  - {get_friendly_name(f)} (key={f.get('key', '')}): Tự động điền bằng RAG, KHÔNG hỏi người dùng"
+            f"  - {get_friendly_name(f)} (key={f.get('key', '')}) [trường tự động — KHÔNG trích xuất vào extracted_fields và KHÔNG hỏi người dùng]"
             for f in auto_fill_fields
         ]) or "  (Không có)"
 
@@ -863,6 +863,34 @@ Phản hồi phải tuân thủ JSON schema được yêu cầu.
             if last_asked_field and (not result.extracted_fields or invalid_extraction):
                 logger.info("Form extraction fast path was ambiguous; retrying with model reasoning")
                 result = await extract(use_thinking=True)
+
+            # ── Post-process: sanitize leaked prompt instructions & auto-fill keys ──
+            _LEAKED_PROMPT_PHRASES = (
+                "tự động điền bằng rag",
+                "không hỏi người dùng",
+                "trường tự động",
+                "không trích xuất vào extracted_fields",
+                "nhập thông tin cho ",
+            )
+            sanitized_extracted = []
+            for item in result.extracted_fields:
+                f_meta = field_by_key.get(item.key)
+                val_low = str(item.value or "").strip().lower()
+                if f_meta is not None and is_auto_fill_field(f_meta):
+                    logger.warning(f"Dropping LLM extraction for auto-fill field key='{item.key}'")
+                    continue
+                if any(phrase in val_low for phrase in _LEAKED_PROMPT_PHRASES):
+                    logger.warning(f"Dropping leaked internal prompt value for key='{item.key}': {item.value!r}")
+                    continue
+                sanitized_extracted.append(item)
+            if len(sanitized_extracted) != len(result.extracted_fields):
+                result = FormExtractionResult(
+                    extracted_fields=sanitized_extracted,
+                    is_complete=result.is_complete,
+                    assistant_reply=result.assistant_reply,
+                    next_field_key=result.next_field_key,
+                    next_field_name=result.next_field_name,
+                )
 
             # ── Post-process: fix logical inconsistencies ─────────────────────
             # Rule 1: is_complete=True 但 next_field_key không null → fix

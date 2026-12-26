@@ -550,7 +550,8 @@ def build_polished_question(
         unit_hint = "" if ("m2" in fn_lower or "m²" in fn_lower) else " *(m²)*"
         q = f"{bold_label} là bao nhiêu{unit_hint} ạ?{opt_suffix}"
     elif any(k in fn_lower for k in ["giá trị", "giá chuyển nhượng", "số tiền", "đơn giá", "thu nhập", "chi phí"]):
-        q = f"{bold_label} là bao nhiêu *(VNĐ)* ạ?{opt_suffix}"
+        money_hint = "" if any(u in fn_lower for u in ("đồng", "vnđ", "vnd")) else " *(VNĐ)*"
+        q = f"{bold_label} là bao nhiêu{money_hint} ạ?{opt_suffix}"
     elif any(k in fn_lower for k in ["hạn mức", "tỷ lệ", "hệ số"]):
         q = f"{bold_label} là bao nhiêu ạ?{opt_suffix}"
     elif any(k in fn_lower for k in ["thửa đất số", "số thửa", "tờ bản đồ"]):
@@ -561,10 +562,13 @@ def build_polished_question(
         q = f"bạn cho biết {bold_label} nhé?{opt_suffix}"
     elif re.search(r"(?:^|[\s/,])(?:số\s*nhà|tòa\s*nhà|toà\s*nhà|ngõ|hẻm|đường|phố|tổ|thôn|ấp|xóm|khóm)(?:$|[\s/,])", fn_lower) and "địa chỉ" not in fn_lower and "thành phố" not in fn_lower:
         q = f"bạn cho biết {bold_label} là gì ạ? *(nếu không có bạn có thể bỏ qua)*"
+    elif any(k in fn_lower for k in ["địa điểm", "nơi lập tờ khai", "nơi viết"]) or (
+        any(k in fn_lower for k in ["phường", "xã", "quận", "huyện", "tỉnh", "thành phố", "địa chỉ"])
+        and not any(k in fn_lower for k in ["cơ quan", "nơi tiếp nhận", "nơi cấp"])
+    ):
+        q = f"{bold_label} là ở đâu ạ?{opt_suffix}"
     elif any(k in fn_lower for k in ["nơi cấp", "nơi lập", "cơ quan", "nơi tiếp nhận"]):
         q = f"{bold_label} là cơ quan / đơn vị nào ạ?{opt_suffix}"
-    elif any(k in fn_lower for k in ["phường", "xã", "quận", "huyện", "tỉnh", "thành phố", "địa chỉ", "nơi viết"]):
-        q = f"{bold_label} là ở đâu ạ?{opt_suffix}"
     elif any(k in fn_lower for k in ["loại đất", "mục đích", "nguồn gốc", "kết cấu", "cấp nhà", "loại nhà", "hạng nhà", "nội dung biến động"]):
         q = f"bạn cho biết {bold_label} là gì ạ?{opt_suffix}"
     else:

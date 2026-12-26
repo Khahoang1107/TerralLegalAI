@@ -441,8 +441,18 @@ def prepare_render_payload(form: FormSchema, payload_dict: dict) -> dict:
     print("DEBUG PAYLOAD_DICT:", payload_dict)
     TRUE_VALUES = {"có", "co", "yes", "true", "1", "x", "☑", "rồi", "đúng"}
     SKIP_LITERALS = {"__skipped__", "bỏ qua", "bo qua", "skip"}
+    LEAKED_INTERNAL_PHRASES = (
+        "tự động điền bằng rag",
+        "không hỏi người dùng",
+        "trường tự động",
+    )
 
-    working_payload = dict(payload_dict or {})
+    working_payload = {}
+    for _pk, _pv in dict(payload_dict or {}).items():
+        if isinstance(_pv, str) and any(p in _pv.lower() for p in LEAKED_INTERNAL_PHRASES):
+            working_payload[_pk] = ""
+        else:
+            working_payload[_pk] = _pv
     if form and isinstance(form.fields, list):
         apply_calculated_fields(form.fields, working_payload)
 
