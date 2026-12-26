@@ -1415,6 +1415,23 @@ def _overlay_form_controls(
                     if dy < best_dy:
                         best_dy = dy
                         best_r_idx = r_idx
+                # Reflow fallback: when earlier filled lines shift a page vertically,
+                # snap to the nearest unclaimed digit row on the same page (or adjacent page).
+                if best_r_idx is None:
+                    for cand_p in (p_idx, p_idx + 1, p_idx - 1):
+                        if cand_p < 0 or cand_p >= len(pdf):
+                            continue
+                        cand_best_dy = 260.0
+                        for r_idx, (rp, _, cells) in enumerate(digit_rows):
+                            if rp != cand_p or r_idx in claimed_digit_row_indices or len(cells) < 2:
+                                continue
+                            rcy = (cells[0].y0 + cells[0].y1) / 2.0
+                            dy = abs(rcy - zcy)
+                            if dy < cand_best_dy:
+                                cand_best_dy = dy
+                                best_r_idx = r_idx
+                        if best_r_idx is not None:
+                            break
                 if best_r_idx is not None:
                     claimed_digit_row_indices.add(best_r_idx)
                     _, digit_page, cells = digit_rows[best_r_idx]
