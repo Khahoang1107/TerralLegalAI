@@ -816,6 +816,34 @@ def _polish_rendered_tables(doc) -> None:
                                 _set_run_font(run, "DejaVu Sans", 12.0)
                 continue
 
+        # Format PNN Table [16] (co-owner list: STT | Họ và tên | MST | CMND/CCCD | Tỷ lệ)
+        # so 10-digit MST values fit cleanly on 1 line without wrapping the last digit.
+        if len(table.rows) >= 2 and len(table.rows[0].cells) == 5:
+            hdr_txt = " ".join(c.text.strip().lower() for c in table.rows[0].cells)
+            if "stt" in hdr_txt and "mst" in hdr_txt and "tỷ lệ" in hdr_txt:
+                for row in table.rows[1:]:
+                    for ci, cell in enumerate(row.cells):
+                        tcPr = cell._tc.get_or_add_tcPr()
+                        old_mar = tcPr.find(qn("w:tcMar"))
+                        if old_mar is not None:
+                            tcPr.remove(old_mar)
+                        tcMar = OxmlElement("w:tcMar")
+                        for side, val in (("top", 35), ("bottom", 35), ("left", 20), ("right", 20)):
+                            el = OxmlElement(f"w:{side}")
+                            el.set(qn("w:w"), str(val))
+                            el.set(qn("w:type"), "dxa")
+                            tcMar.append(el)
+                        tcPr.append(tcMar)
+                        for p in cell.paragraphs:
+                            p.paragraph_format.left_indent = Pt(0)
+                            p.paragraph_format.right_indent = Pt(0)
+                            p.paragraph_format.first_line_indent = Pt(0)
+                            if ci in (0, 2, 4):
+                                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                            for run in p.runs:
+                                _set_run_font(run, "Times New Roman", 9.0 if ci in (2, 3) else 10.0)
+                continue
+
         if len(table.rows) < 3:
             continue
         code_row_idx = None
@@ -1436,9 +1464,9 @@ def _overlay_form_controls(
                 # Skip zones already rendered natively via a Jinja tag in the DOCX
                 if mapped_key and mapped_key in bound_keys:
                     continue
-                if fkey in bound_keys and len(zones) == 1 and (z_idx_int is None or z_idx_int <= 10**11):
+                if fkey in bound_keys and len(zones) == 1:
                     continue
-                if not mapping_dict and fkey in bound_keys and (z_idx_int is None or z_idx_int <= 10**11):
+                if fkey in bound_keys and (z_idx_int is None or z_idx_int <= 10**11):
                     continue
                 p_idx = int(z.get("page", 1)) - 1
                 if p_idx < 0 or p_idx >= len(pdf):
